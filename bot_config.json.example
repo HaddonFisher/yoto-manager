@@ -17,11 +17,17 @@
     "dropbox_base_path": "/Yoto Cards"
   },
   "dropbox": {
+    "app_key_ref": "op://Yoto/Dropbox Yoto Audiobooks/app_key",
+    "app_secret_ref": "op://Yoto/Dropbox Yoto Audiobooks/app_secret",
+    "refresh_token_ref": "op://Yoto/Dropbox Yoto Audiobooks/refresh_token",
     "app_key": "",
     "app_secret": "",
     "refresh_token": ""
   },
   "audiobooks": {
     "root": "/audiobooks"
+  },
+  "onepassword": {
+    "service_account_token_file": "~/.config/yoto-manager/op-service-account-token"
   }
 }

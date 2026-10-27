@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -39,6 +40,7 @@ from datetime import date
 from pathlib import Path
 
 import audiobooks
+import onepassword
 
 SCRIPT_DIR = Path(__file__).parent.resolve()
 DROPBOX_TOKEN_PLACEHOLDER = "REPLACE_ME"
@@ -222,47 +224,151 @@ def collect_backup(cfg: dict) -> dict:
     return cfg
 
 
+DEFAULT_OP_ITEM = "op://Yoto/Dropbox Yoto Audiobooks"
+
+
 def collect_audiobooks(cfg: dict) -> dict:
-    """/audiobook reads the Dropbox Audiobooks folder through the API (it's
-    not synced to this host). That needs a Dropbox app's key + secret and a
-    long-lived refresh token, which this step gets with a one-time sign-in:
-    open a URL, approve, paste back the code. The bot then fetches
-    short-lived access tokens itself. Separate from the backup token."""
+    """Part of the full walk-through; `--dropbox-login` runs just this."""
     print("\n── Feature: /audiobook (audiobooks from Dropbox) ──")
+    dbx = cfg.get("dropbox") or {}
+    refs = [dbx.get(f"{f}_ref") for f in audiobooks.DROPBOX_FIELDS]
+    where = ("1Password" if any(refs) else
+             "bot_config.json" if dbx.get("refresh_token") else None)
+    print(f"  currently: {'connected via ' + where if where else 'not connected'}"
+          f", folder {audiobooks.audiobooks_root(cfg)!r}")
+    if not ask_yes_no("Set up or redo the Dropbox sign-in now?", default=not where):
+        return cfg
+    return dropbox_login(cfg)
+
+
+def _store_choice(cfg: dict) -> str | None:
+    """Ask where the credentials live; returns the op://Vault/Item prefix,
+    or None for plain values in bot_config.json."""
+    dbx = cfg.get("dropbox") or {}
+    existing = dbx.get("app_key_ref") or ""
+    if not onepassword.op_binary():
+        print("  1Password CLI (op) not found -- credentials will be stored in bot_config.json.")
+        return None
+    if not ask_yes_no("Keep the Dropbox credentials in 1Password (recommended)?",
+                      default=bool(existing) or not dbx.get("app_key")):
+        return None
+    current = existing.rsplit("/", 1)[0] if existing else None
+    while True:
+        prefix = ask_value("1Password item (op://Vault/Item)", current=current,
+                           default=DEFAULT_OP_ITEM).rstrip("/")
+        try:
+            onepassword.parse_ref(prefix + "/app_key")
+            return prefix
+        except onepassword.OnePasswordError as e:
+            print(f"  ⚠️  {e}")
+
+
+def _pbcopy(text: str) -> None:
+    subprocess.run(["pbcopy"], input=text, text=True, check=False)
+
+
+def _save_refresh_token(cfg: dict, ref: str, token: str) -> bool:
+    """Write the refresh token into 1Password. Tries the bot's service
+    account first, then (if that's read-only) the desktop app. If both
+    fail, puts it on the clipboard for a manual paste. Never prints it."""
+    attempts = []
+    try:
+        attempts.append(("service account", onepassword.op_env(cfg)))
+    except onepassword.OnePasswordError:
+        pass
+    desktop_env = {k: v for k, v in os.environ.items() if k != "OP_SERVICE_ACCOUNT_TOKEN"}
+    attempts.append(("1Password app (you may get a Touch ID prompt)", desktop_env))
+    for label, env in attempts:
+        try:
+            onepassword.op_set_field(ref, token, cfg, env=env)
+            print(f"  ✅ Saved the refresh token to {ref} via the {label}.")
+            return True
+        except onepassword.OnePasswordError as e:
+            print(f"  ⚠️  Couldn't save via the {label}: {e}")
+
+    vault, item, _, field = onepassword.parse_ref(ref)
+    if shutil.which("pbcopy"):
+        _pbcopy(token)
+        print(f"  The refresh token is on your clipboard. In 1Password, open {item!r} in the")
+        print(f"  {vault!r} vault, add a password field labelled '{field}', paste, and save.")
+        input("  Press Enter once it's saved… ")
+        _pbcopy("")  # clear the clipboard again
+        onepassword.clear_cache()
+        ok, detail = onepassword.check_ref(ref, cfg, allow_desktop=True)
+        print(f"  {'✅' if ok else '❌'} {ref}: {detail}")
+        return ok
+    print(f"  ❌ Could not save the refresh token. Add field '{field}' to {item!r} by hand,")
+    print("     then re-run: python3 install.py --dropbox-login")
+    return False
+
+
+def dropbox_login(cfg: dict) -> dict:
+    """One-time Dropbox sign-in (OAuth PKCE, no redirect: you paste back the
+    code Dropbox shows). Gets a long-lived refresh token and stores it in
+    1Password (or bot_config.json). The bot then fetches short-lived access
+    tokens itself. Separate from the backup's dropbox_api_token."""
+    print("  Needs a Dropbox app (dropbox.com/developers/apps): Scoped access, Full Dropbox,")
+    print("  with files.metadata.read + files.content.read ticked on its Permissions tab.")
     dbx = dict(cfg.get("dropbox", {}))
-    connected = all(dbx.get(k) for k in ("app_key", "app_secret", "refresh_token"))
-    root = (cfg.get("audiobooks") or {}).get("root")
-    print(f"  currently: {'connected' if connected else 'not connected'}"
-          + (f", folder {root!r}" if root else ""))
-    question = ("Change the Dropbox sign-in or audiobooks folder?" if connected
-                else "Set up /audiobook now?")
-    if not ask_yes_no(question, default=not connected):
+    prefix = _store_choice(cfg)
+
+    if prefix:
+        for f in audiobooks.DROPBOX_FIELDS:
+            dbx[f"{f}_ref"] = f"{prefix}/{f}"
+            dbx[f] = ""          # nothing secret left in bot_config.json
+        onepassword.clear_cache()
+        trial = {**cfg, "dropbox": dbx}
+        ok, detail = onepassword.check_ref(dbx["app_key_ref"], trial, allow_desktop=True)
+        print(f"  {'✅' if ok else '❌'} {dbx['app_key_ref']}: {detail}")
+        if not ok:
+            print("  Create that item with an 'app_key' field (and 'app_secret'), then re-run.")
+            cfg["dropbox"] = dbx
+            return cfg
+        app_key = onepassword.op_read(dbx["app_key_ref"], trial, allow_desktop=True)
+        ok, detail = onepassword.check_ref(dbx["app_secret_ref"], trial, allow_desktop=True)
+        print(f"  {'✅' if ok else '➖'} {dbx['app_secret_ref']}: "
+              f"{detail if ok else 'not set (optional with PKCE)'}")
+        if not ok:
+            dbx.pop("app_secret_ref")
+    else:
+        for f in audiobooks.DROPBOX_FIELDS:
+            dbx.pop(f"{f}_ref", None)
+        dbx["app_key"] = ask_value("Dropbox app key", current=dbx.get("app_key") or None)
+        dbx["app_secret"] = ask_value("Dropbox app secret (optional)",
+                                      current=dbx.get("app_secret"), secret=True)
+        app_key = dbx["app_key"]
+        trial = {**cfg, "dropbox": dbx}
+
+    if not app_key:
+        print("  No app key -- skipping sign-in.")
+        cfg["dropbox"] = dbx
         return cfg
 
-    print("  Needs a Dropbox app (dropbox.com/developers/apps) with Full Dropbox access")
-    print("  and the files.metadata.read + files.content.read permissions.")
-    old_key = dbx.get("app_key")
-    dbx["app_key"] = ask_value("Dropbox app key", current=dbx.get("app_key"))
-    dbx["app_secret"] = ask_value("Dropbox app secret", current=dbx.get("app_secret"), secret=True)
+    verifier, challenge = audiobooks.pkce_pair()
+    print("\n  1. Open this URL, sign in as the Dropbox account with the audiobooks, click Allow:")
+    print(f"     {audiobooks.dropbox_authorize_url(app_key, challenge)}")
+    code = input("  2. Paste the code Dropbox shows you: ").strip()
+    if not code:
+        print("  No code entered -- sign-in skipped.")
+        cfg["dropbox"] = dbx
+        return cfg
+    try:
+        token = audiobooks.dropbox_exchange_code(app_key, code, code_verifier=verifier)
+    except Exception as e:
+        print(f"  ❌ Sign-in failed: {e}")
+        cfg["dropbox"] = dbx
+        return cfg
+    refresh = token.get("refresh_token")
+    if not refresh:
+        print("  ❌ Dropbox didn't return a refresh token (was token_access_type=offline dropped?).")
+        cfg["dropbox"] = dbx
+        return cfg
 
-    need_signin = (not dbx.get("refresh_token") or dbx["app_key"] != old_key
-                   or ask_yes_no("Sign in to Dropbox again?", default=False))
-    if need_signin and dbx["app_key"] and dbx["app_secret"]:
-        print("\n  1. Open this URL, sign in as the Dropbox account that has the audiobooks,")
-        print("     and click Allow:")
-        print(f"     {audiobooks.dropbox_authorize_url(dbx['app_key'])}")
-        code = input("  2. Paste the code Dropbox shows you: ").strip()
-        if code:
-            try:
-                data = audiobooks.dropbox_exchange_code(dbx["app_key"], dbx["app_secret"], code)
-                if data.get("refresh_token"):
-                    dbx["refresh_token"] = data["refresh_token"]
-                    print("  ✅ Dropbox connected.")
-                else:
-                    print("  ⚠️  Dropbox didn't return a refresh token -- not saved.")
-            except Exception as e:
-                print(f"  ⚠️  Sign-in failed: {e}")
-                print("     Nothing saved for the token; re-run this script to try again.")
+    if prefix:
+        _save_refresh_token(trial, dbx["refresh_token_ref"], refresh)
+    else:
+        dbx["refresh_token"] = refresh
+        print("  ✅ Dropbox connected (refresh token will be saved in bot_config.json).")
     cfg["dropbox"] = dbx
 
     books = dict(cfg.get("audiobooks", {}))
@@ -274,7 +380,7 @@ def collect_audiobooks(cfg: dict) -> dict:
 
 # ── Summary + confirm ─────────────────────────────────────────────────────
 
-SECRET_KEYS = {"telegram_bot_token", "dropbox_api_token", "app_secret", "refresh_token"}
+SECRET_KEYS = {"telegram_bot_token", "dropbox_api_token", "app_key", "app_secret", "refresh_token"}
 
 
 def _flat_view(cfg: dict, prefix: str = "") -> list[tuple[str, str]]:
@@ -397,6 +503,27 @@ def validate_dropbox(token: str, base_path: str) -> Result:
     return Result("Dropbox", "PASS", f"account {who}; wrote + removed a test file at {base_path}")
 
 
+def validate_onepassword(cfg: dict) -> list[Result]:
+    """Each op:// reference must resolve *the way the bot will* -- with the
+    service account, not the desktop app. Reports lengths, never values."""
+    refs = [(f, (cfg.get("dropbox") or {}).get(f"{f}_ref")) for f in audiobooks.DROPBOX_FIELDS]
+    refs = [(f, r) for f, r in refs if r]
+    if not refs:
+        return []
+    try:
+        onepassword.op_env(cfg)
+    except onepassword.OnePasswordError as e:
+        return [Result("1Password service account", "FAIL",
+                       f"{e} -- the bot runs under launchd and can't use Touch ID")]
+    onepassword.clear_cache()
+    out = []
+    for field, ref in refs:
+        ok, detail = onepassword.check_ref(ref, cfg)
+        out.append(Result(f"1Password {field}", "PASS" if ok else "FAIL",
+                          f"{ref} ({detail})" if ok else detail))
+    return out
+
+
 def validate_audiobooks(cfg: dict) -> Result:
     if not cfg.get("dropbox"):
         return Result("Audiobooks (Dropbox)", "SKIP", "not set up")
@@ -497,6 +624,7 @@ def run_validation(cfg: dict, config_dir: Path) -> list[Result]:
     else:
         results.append(Result("Backup", "SKIP", "feature disabled"))
 
+    results.extend(validate_onepassword(cfg))
     results.append(validate_audiobooks(cfg))
 
     if cfg.get("apple_music_enabled"):
@@ -541,6 +669,9 @@ def main() -> int:
                          help="Path to bot_config.json (default: alongside this script). "
                               "Point this at a copy to test the installer without touching "
                               "a live config.")
+    parser.add_argument("--dropbox-login", action="store_true",
+                         help="Only do the one-time Dropbox sign-in for /audiobook "
+                              "(stores the refresh token in 1Password), then validate it.")
     args = parser.parse_args()
 
     config_path = args.config.resolve()
@@ -553,6 +684,18 @@ def main() -> int:
 
     old_cfg = load_config(config_path)
     cfg = json.loads(json.dumps(old_cfg))  # deep copy to diff against later
+
+    if args.dropbox_login:
+        print("\n── Dropbox sign-in for /audiobook ──")
+        cfg = dropbox_login(cfg)
+        if cfg != old_cfg:
+            if not show_summary_and_confirm(old_cfg, cfg):
+                print("\nNothing written to bot_config.json.")
+                return 1
+            save_config(config_path, cfg)
+            print(f"  ✅  wrote {config_path}")
+        results = validate_onepassword(cfg) + [validate_audiobooks(cfg)]
+        return 0 if print_results(results) else 2
 
     cfg = collect_core(cfg)
     note_yoto_auth(config_dir)

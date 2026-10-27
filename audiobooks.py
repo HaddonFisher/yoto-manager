@@ -23,10 +23,13 @@ limits so container overhead and bitrate variance can't push one over.
 """
 from __future__ import annotations
 
+import base64
 import difflib
+import hashlib
 import json
 import math
 import re
+import secrets
 import shutil
 import subprocess
 import threading
@@ -37,6 +40,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path, PurePosixPath
 from typing import Callable, Optional
+
+import onepassword
 
 # ── Yoto limits ───────────────────────────────────────────────────────────
 YOTO_MAX_TRACK_BYTES   = 100 * 1024 * 1024
@@ -75,25 +80,39 @@ DROPBOX_CONTENT_URL = 'https://content.dropboxapi.com/2'
 DOWNLOAD_CHUNK      = 1024 * 1024
 
 
-def dropbox_authorize_url(app_key: str) -> str:
-    """URL the user opens once to approve the app. token_access_type=offline
-    is what makes Dropbox hand back a long-lived refresh token."""
-    return 'https://www.dropbox.com/oauth2/authorize?' + urllib.parse.urlencode({
+def pkce_pair() -> tuple:
+    """(code_verifier, code_challenge) for OAuth PKCE (RFC 7636, S256)."""
+    verifier  = secrets.token_urlsafe(64)            # 86 chars, within 43..128
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode()).digest()).rstrip(b'=').decode()
+    return verifier, challenge
+
+
+def dropbox_authorize_url(app_key: str, code_challenge: str = '') -> str:
+    """URL the user opens once to approve the app. No redirect_uri, so
+    Dropbox shows the code on the page for pasting back.
+    token_access_type=offline is what gets a long-lived refresh token."""
+    params = {
         'client_id':         app_key,
         'response_type':     'code',
         'token_access_type': 'offline',
-    })
+    }
+    if code_challenge:
+        params.update(code_challenge=code_challenge, code_challenge_method='S256')
+    return 'https://www.dropbox.com/oauth2/authorize?' + urllib.parse.urlencode(params)
 
 
-def dropbox_exchange_code(app_key: str, app_secret: str, code: str) -> dict:
-    """Swap the one-time code from the authorize page for tokens.
-    Returns Dropbox's JSON (refresh_token, access_token, expires_in, …)."""
-    return _post_form(DROPBOX_TOKEN_URL, {
-        'grant_type':    'authorization_code',
-        'code':          code.strip(),
-        'client_id':     app_key,
-        'client_secret': app_secret,
-    })
+def dropbox_exchange_code(app_key: str, code: str, code_verifier: str = '',
+                          app_secret: str = '') -> dict:
+    """Swap the one-time code from the authorize page for tokens. With PKCE
+    the verifier proves it's us, so the secret isn't sent. Returns Dropbox's
+    JSON (refresh_token, access_token, expires_in, …)."""
+    fields = {'grant_type': 'authorization_code', 'code': code.strip(), 'client_id': app_key}
+    if code_verifier:
+        fields['code_verifier'] = code_verifier
+    else:
+        fields['client_secret'] = app_secret
+    return _post_form(DROPBOX_TOKEN_URL, fields)
 
 
 def _post_form(url: str, fields: dict) -> dict:
@@ -110,7 +129,9 @@ def _post_form(url: str, fields: dict) -> dict:
 
 
 class DropboxClient:
-    """Minimal Dropbox API client using an app key/secret + refresh token.
+    """Minimal Dropbox API client using an app key (+ optional secret) and a
+    refresh token. The secret is optional because a PKCE-issued refresh
+    token can be refreshed with the app key alone.
 
     Access tokens are short-lived (~4h); one is fetched on first use and
     re-fetched a minute before it expires, or immediately after a 401.
@@ -128,12 +149,20 @@ class DropboxClient:
     def access_token(self, force: bool = False) -> str:
         with self._lock:
             if force or not self._access_token or time.time() > self._expires_at - 60:
-                data = _post_form(DROPBOX_TOKEN_URL, {
+                fields = {
                     'grant_type':    'refresh_token',
                     'refresh_token': self.refresh_token,
                     'client_id':     self.app_key,
-                    'client_secret': self.app_secret,
-                })
+                }
+                if self.app_secret:
+                    fields['client_secret'] = self.app_secret
+                try:
+                    data = _post_form(DROPBOX_TOKEN_URL, fields)
+                except DropboxError as e:
+                    if 'invalid_grant' in str(e):
+                        # Revoked/rotated in 1Password: re-read next time.
+                        onepassword.clear_cache()
+                    raise
                 if not data.get('access_token'):
                     raise DropboxError(f'Dropbox returned no access_token: {str(data)[:200]}')
                 self._access_token = data['access_token']
@@ -204,15 +233,40 @@ class DropboxClient:
         return written
 
 
-def client_from_config(cfg: dict) -> DropboxClient:
+DROPBOX_FIELDS = ('app_key', 'app_secret', 'refresh_token')
+
+
+def dropbox_credentials(cfg: dict, allow_desktop: bool = False) -> dict:
+    """Resolve the Dropbox app key, secret and refresh token.
+
+    Each field comes from 1Password when dropbox.<field>_ref (an op://
+    reference) is set, otherwise from the plain dropbox.<field> value. A
+    reference that is set but can't be read is an error — it never falls
+    back to a stale plain value. app_secret is optional (PKCE).
+    """
     dbx = cfg.get('dropbox') or {}
-    missing = [k for k in ('app_key', 'app_secret', 'refresh_token') if not dbx.get(k)]
+    creds = {}
+    for f in DROPBOX_FIELDS:
+        ref = dbx.get(f'{f}_ref')
+        if ref:
+            try:
+                creds[f] = onepassword.op_read(ref, cfg, allow_desktop=allow_desktop)
+            except onepassword.OnePasswordError as e:
+                raise DropboxNotConfigured(f'Dropbox {f}: {e}') from None
+        else:
+            creds[f] = dbx.get(f) or ''
+    return creds
+
+
+def client_from_config(cfg: dict, allow_desktop: bool = False) -> DropboxClient:
+    creds = dropbox_credentials(cfg, allow_desktop=allow_desktop)
+    missing = [k for k in ('app_key', 'refresh_token') if not creds.get(k)]
     if missing:
         raise DropboxNotConfigured(
-            'Dropbox is not connected (missing ' + ', '.join(missing) +
-            ' in bot_config.json). Run `python3 install.py` and do the Dropbox sign-in step.'
+            'Dropbox is not connected (no ' + ', '.join(missing) + ' in bot_config.json '
+            'or 1Password). Run `python3 install.py --dropbox-login`.'
         )
-    return DropboxClient(dbx['app_key'], dbx['app_secret'], dbx['refresh_token'])
+    return DropboxClient(creds['app_key'], creds['app_secret'], creds['refresh_token'])
 
 
 def audiobooks_root(cfg: dict) -> str:
