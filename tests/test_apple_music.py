@@ -361,3 +361,49 @@ class JobPersistenceTests(_BotHarness):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AmSearchAlertTests(unittest.TestCase):
+    """The /find alert must match the real failure: a timeout is not a denial."""
+
+    def setUp(self):
+        self.p = [mock.patch.object(tb, '_error_logger', None)]
+        for p in self.p:
+            p.start()
+
+    def tearDown(self):
+        for p in self.p:
+            p.stop()
+
+    def _search(self, run):
+        with mock.patch.object(tb.subprocess, 'run', run):
+            self.assertIsNone(tb.am_search('fuel'))
+        return tb._am_failure_alert('fuel')
+
+    def test_timeout_is_not_reported_as_denied(self):
+        def run(*a, **k):
+            raise subprocess.TimeoutExpired('osascript', 15)
+        msg = self._search(run)
+        self.assertEqual(tb._am_last_failure, 'timeout')
+        self.assertIn("didn't respond", msg)
+        self.assertNotIn('-1743', msg)
+        self.assertIn(tb._TCC_CLIENT_NAME, msg)
+
+    def test_denial_gives_search_based_steps_and_no_terminal_advice(self):
+        msg = self._search(lambda *a, **k: subprocess.CompletedProcess(
+            a, 1, '', 'execution error: Not authorized to send Apple events to Music. (-1743)'))
+        self.assertEqual(tb._am_last_failure, 'denied')
+        self.assertIn('type *Automation* in the search field', msg)
+        self.assertIn(f'Find *{tb._TCC_CLIENT_NAME}*', msg)
+        self.assertNotIn('Terminal first', msg)
+        self.assertIn("won't help", msg)
+
+    def test_success_clears_failure(self):
+        tb._am_last_failure = 'timeout'
+        with mock.patch.object(tb.subprocess, 'run', lambda *a, **k: subprocess.CompletedProcess(
+                a, 0, '1|||Fuel|||Metallica|||Reload|||matched\n', '')):
+            self.assertEqual(len(tb.am_search('fuel')), 1)
+        self.assertEqual(tb._am_last_failure, '')
+
+    def test_client_name_matches_the_running_interpreter(self):
+        self.assertEqual(tb._TCC_CLIENT_NAME, f'python{sys.version_info[0]}.{sys.version_info[1]}')

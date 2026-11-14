@@ -132,6 +132,16 @@ _error_logger:    Optional[logging.Logger] = None
 
 # Debounce for Apple Music Automation-permission alerts (avoid flooding on repeated /find failures)
 _am_auth_alert_last_sent: float = 0.0
+# Why the last am_search returned None: 'denied' (macOS refused the Apple
+# Event, -1743), 'timeout' (Music didn't answer — usually because some
+# permission prompt is waiting on screen, which stalls Music's Apple Event
+# handling for every client), or 'error'. Picks the right alert text.
+_am_last_failure: str = ''
+# The name macOS lists this bot under in Privacy & Security. The bot runs as
+# a bare Homebrew python binary (no app bundle), so TCC identifies it by
+# path, …/python@3.13/<version>/…/bin/python3.13, and shows "python3.13".
+# A Homebrew upgrade changes that path, which drops the grant.
+_TCC_CLIENT_NAME = f'python{sys.version_info.major}.{sys.version_info.minor}'
 _AM_AUTH_ALERT_COOLDOWN:  int   = 600   # seconds (10 min)
 
 
@@ -2846,6 +2856,8 @@ def am_search(query: str, offset: int = 0):
     or None on osascript/Automation error (caller should alert and fall back).
     Requires macOS + Music app.  offset skips the first N results (pagination).
     """
+    global _am_last_failure
+    _am_last_failure = ''
     safe = query.replace('"', "'").replace('\\', '').replace('\n', ' ')[:200]
     script = (
         'tell application "Music"\n'
@@ -2882,6 +2894,7 @@ def am_search(query: str, offset: int = 0):
             )
             label = 'Automation permission denied (-1743)' if is_auth else 'osascript non-zero exit'
             log_error(f'am_search {label} — query={query!r}  stderr={stderr_snip}')
+            _am_last_failure = 'denied' if is_auth else 'error'
             return None
         tracks = []
         for line in r.stdout.strip().split('\n'):
@@ -2899,13 +2912,14 @@ def am_search(query: str, offset: int = 0):
         return tracks
     except subprocess.TimeoutExpired:
         log_error(
-            f'am_search timeout (>15s) — query={query!r}. '
-            'Music.app may be blocked on a TCC permission prompt (Automation consent). '
-            'Check System Settings → Privacy & Security → Automation.'
+            f'am_search timeout (>15s) — query={query!r}. Music did not answer; usually a '
+            'permission prompt (for any app) is waiting on screen, which stalls Music.'
         )
+        _am_last_failure = 'timeout'
         return None
     except Exception as e:
         log_error(f'am_search error — query={query!r}: {e}')
+        _am_last_failure = 'error'
         return None
 
 
@@ -3107,6 +3121,40 @@ def am_copy_to_temp(source_path: str, title: str, artist: str = '') -> str:
 # button's callback data. Kept off pending_matches so offering one never
 # clobbers a selection he's in the middle of.
 _AM_FALLBACKS: dict = {}
+
+
+def _am_failure_alert(query: str) -> str:
+    """Telegram text for a failed am_search, matched to why it failed.
+
+    Deliberately doesn't say "run osascript in Terminal": that grants
+    Terminal, not this launchd-run bot. And it says to *search* System
+    Settings for "Automation" because Privacy & Security's layout varies
+    between macOS versions."""
+    q = query.replace('`', "'")
+    if _am_last_failure == 'timeout':
+        return (
+            '⚠️ *Apple Music didn\'t respond*\n'
+            'Music took more than 15 seconds to answer. That usually means a permission '
+            'prompt is waiting on the Mac — for *any* app, not just this bot — and Music '
+            'won\'t answer anyone until it\'s dealt with. It can also be a dialog inside Music.\n\n'
+            '*To fix:* on the Mac, answer any "would like to control Music" or '
+            '"access your media library" prompt (Allow it if it names '
+            f'*{_TCC_CLIENT_NAME}*), close any dialog in Music, then try /find again.\n\n'
+            f'Query: `{q}`\n_Falling back to YouTube…_')
+    if _am_last_failure == 'denied':
+        return (
+            '⚠️ *Apple Music blocked by macOS*\n'
+            'macOS refused to let the bot control Music (error -1743).\n\n'
+            '*To fix, on the Mac:*\n'
+            '1. Open *System Settings* and type *Automation* in the search field at the '
+            'top left, then open *Automation*.\n'
+            f'2. Find *{_TCC_CLIENT_NAME}* in the list and turn on *Music* under it.\n'
+            f'3. If *{_TCC_CLIENT_NAME}* isn\'t listed, send /find again — the bot will make '
+            'macOS show the permission prompt; click *Allow*.\n'
+            '_(Running osascript in Terminal won\'t help: that grants Terminal, not the bot.)_\n\n'
+            f'Query: `{q}`\n_Falling back to YouTube…_')
+    return ('⚠️ *Apple Music search failed* (see yoto\\_errors.log on the Mac).\n\n'
+            f'Query: `{q}`\n_Falling back to YouTube…_')
 
 
 def _offer_am_youtube_fallback(bot_token: str, chat_id: int, title: str,
@@ -3407,24 +3455,12 @@ def handle_find_command(bot_token: str, chat_id: int, from_uid: int,
     log_activity(f'am_search query={query!r} → {"error" if tracks is None else f"{len(tracks)} result(s)"}')
 
     if tracks is None:
-        # osascript failed — likely macOS Automation permission denied (error -1743).
         # Send an actionable alert, rate-limited to avoid spam on repeated /find failures.
         global _am_auth_alert_last_sent
         now = time.time()
         if now - _am_auth_alert_last_sent >= _AM_AUTH_ALERT_COOLDOWN:
             _am_auth_alert_last_sent = now
-            tg_send(bot_token, chat_id,
-                    '⚠️ *Apple Music automation denied*\n'
-                    "Yoto Manager couldn't reach your Music library — macOS blocked the "
-                    'Apple Events request (Automation permission, usually error -1743).\n\n'
-                    '*To fix:*\n'
-                    '1. Open *System Settings → Privacy & Security → Automation*\n'
-                    '2. Enable the *Music* checkbox under the Python entry\n'
-                    '3. If no Python entry appears, run this in Terminal first:\n'
-                    "`osascript -e 'tell application \"Music\" to name'`\n"
-                    '   then approve the permission prompt that appears.\n\n'
-                    f'Query: `{query}`\n'
-                    '_Falling back to YouTube…_')
+            tg_send(bot_token, chat_id, _am_failure_alert(query))
         else:
             tg_send(bot_token, chat_id,
                     f'⚠️ Apple Music still unreachable — trying YouTube for `{query}`…')
