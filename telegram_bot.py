@@ -49,6 +49,7 @@ PENDING_FILE            = Path('bot_pending.json')
 RESTART_ACK_FILE        = Path('bot_restart_ack.json')
 RECENT_PLAYLISTS_FILE   = Path('recent_playlists.json')
 LAST_COMMAND_FILE       = Path('bot_last_command.json')
+JOBS_FILE               = Path('bot_jobs.json')
 BACKUP_STATUS_FILE      = Path('backup_status.json')  # TODO item 6: last-successful-backup signal
 ACTIVITY_LOG_FILE       = Path('yoto_activity.log')
 ERROR_LOG_FILE          = Path('yoto_errors.log')
@@ -443,6 +444,78 @@ def _ensure_job_worker() -> None:
             _JOB_WORKER_STARTED = True
 
 
+# ── Queued jobs survive restarts ──────────────────────────────────────────
+# Every queued job is also written to bot_jobs.json (minus the bot token,
+# which is re-added from config on load) and removed when it finishes, so
+# a restart — e.g. to unstick a hung job — doesn't silently drop work
+# queued behind it. A job resumed twice without finishing is dropped, so
+# one bad job can't wedge every restart.
+_JOBS_FILE_LOCK = threading.Lock()
+_JOB_MAX_RESUMES = 2
+
+
+def _job_summary(job: dict) -> str:
+    if job.get('audiobook'):
+        return f'audiobook {job["audiobook"].get("name")!r}'
+    titles = [t.get('title', '?') for key in ('am_pending_tracks', 'am_tracks', 'tracks')
+              for t in job.get(key) or []]
+    return f'{len(titles)} track(s) {titles[:5]!r}'
+
+
+def _write_jobs(update) -> None:
+    with _JOBS_FILE_LOCK:
+        try:
+            jobs = json.loads(JOBS_FILE.read_text()) if JOBS_FILE.exists() else []
+        except Exception as e:
+            log_error(f'could not read {JOBS_FILE} — starting a fresh job list', exc=e)
+            jobs = []
+        jobs = update(jobs)
+        try:
+            tmp = JOBS_FILE.with_suffix('.tmp')
+            tmp.write_text(json.dumps(jobs, indent=2))
+            os.replace(tmp, JOBS_FILE)
+        except Exception as e:
+            log_error(f'could not write {JOBS_FILE}', exc=e)
+
+
+def _enqueue_job(job: dict, persist: bool = True) -> None:
+    job.setdefault('job_id', uuid.uuid4().hex[:12])
+    target = card_title(job['card']) if job.get('card') else '(new card)'
+    log_activity(f'job queued  id={job["job_id"]}  playlist={target!r}  {_job_summary(job)}')
+    if persist:
+        saved = {k: v for k, v in job.items() if k != 'bot_token'}
+        _write_jobs(lambda jobs: [j for j in jobs if j.get('job_id') != job['job_id']] + [saved])
+    _JOB_QUEUE.put(job)
+
+
+def _job_finished(job: dict) -> None:
+    if job and job.get('job_id'):
+        _write_jobs(lambda jobs: [j for j in jobs if j.get('job_id') != job['job_id']])
+
+
+def _resume_saved_jobs(bot_token: str) -> int:
+    """Re-queue jobs left in bot_jobs.json by a previous process."""
+    resumed = []
+
+    def _take(jobs: list) -> list:
+        keep = []
+        for j in jobs:
+            j['resumes'] = j.get('resumes', 0) + 1
+            if j['resumes'] > _JOB_MAX_RESUMES:
+                log_error(f'dropping job {j.get("job_id")} after {_JOB_MAX_RESUMES} resumes: '
+                          f'{_job_summary(j)}')
+                continue
+            keep.append(j)
+            resumed.append(j)
+        return keep
+    _write_jobs(_take)
+    for j in resumed:
+        _enqueue_job({**j, 'bot_token': bot_token}, persist=False)
+        tg_send(bot_token, j['chat_id'],
+                f'🔁 Resuming a job from before the restart: {_md(_job_summary(j))}')
+    return len(resumed)
+
+
 def _job_worker() -> None:
     """Background thread: pulls jobs from _JOB_QUEUE and processes them."""
     while True:
@@ -452,6 +525,7 @@ def _job_worker() -> None:
         except Exception as e:
             log_error(f'job_worker error: {e}', exc=e)
         finally:
+            _job_finished(job)
             _JOB_QUEUE.task_done()
 
 
@@ -473,38 +547,38 @@ def _process_job(job: dict) -> None:
                 '❌ No Yoto token — open the dashboard and log in first.')
         return
 
-    # Apple Music tracks that still need to be downloaded first
-    am_pending_tracks = job.get('am_pending_tracks', [])
-    for t in am_pending_tracks:
-        title        = t.get('title', '')
-        _CLOUD_ONLY  = {'matched', 'purchased', 'uploaded', 'subscription'}
-        cloud_status = t.get('cloud_status', '')
-        if cloud_status in _CLOUD_ONLY:
-            tg_send(bot_token, chat_id, f'☁️ Downloading *{title}* from iTunes Match…')
-        else:
-            tg_send(bot_token, chat_id, f'⬇️ Getting *{title}* from Music library…')
-        path = am_download(t['id'], title=title, artist=t.get('artist', ''))
-        if not path:
-            tg_send(bot_token, chat_id,
-                    f'⚠️ *{title}* — download timed out, skipping')
-            continue
+    # Apple Music tracks that still need to be downloaded first. Each gets one
+    # progress message edited in place; every step is time-bounded, so a
+    # stuck download or a macOS permission prompt fails this track (with a
+    # YouTube fallback button) instead of freezing the queue.
+    for t in job.get('am_pending_tracks', []):
+        title    = t.get('title', '')
+        artist   = t.get('artist', '')
+        progress = _ProgressMessage(bot_token, chat_id,
+                                    f'🎵 {_b(title)} → {_b(playlist)}')
         try:
-            local_path = am_copy_to_temp(path, title, t.get('artist', ''))
-        except Exception as e:
-            tg_send(bot_token, chat_id, f'❌ Could not copy *{title}*: `{e}`')
+            progress.update('⬇️ Downloading from Apple Music…', force=True)
+            path = am_download(t['id'], title=title, artist=artist,
+                               on_progress=progress.update)
+            progress.update('📁 Found the file, copying…', force=True)
+            local_path = am_copy_to_temp(path, title, artist)
+        except AMError as e:
+            log_error(f'job am fail  track={title!r}  playlist={playlist!r}  err={e}')
+            progress.update(f'❌ {_md(e)}', force=True)
+            _offer_am_youtube_fallback(bot_token, chat_id, title, artist, playlist)
             continue
-        tg_send(bot_token, chat_id, f'⏳ Uploading *{title}* → *{playlist}*…')
+        progress.update('⏫ Uploading to Yoto…', force=True)
         ok, err = _upload_core(local_path, title, card, token)
         if ok:
             record_recent_playlist(card.get('cardId') or card.get('id', ''), playlist)
             backup_track(bot_token, chat_id, local_path, title, playlist)
             if err:
                 tg_send(bot_token, chat_id, err)
-            tg_send(bot_token, chat_id, f'✅ *{title}* → *{playlist}*')
+            progress.update(f'✅ Added to {_b(playlist)}', force=True)
             log_activity(f'job upload ok  track={title!r}  playlist={playlist!r}')
         else:
             log_error(f'job upload fail  track={title!r}  playlist={playlist!r}  err={err}')
-            tg_send(bot_token, chat_id, f'❌ *{title}* failed: `{err[:200]}`')
+            progress.update(f'❌ Upload failed: `{err[:200].replace("`", "")}`', force=True)
 
     # Apple Music pre-downloaded tracks (file_path already available)
     am_tracks = job.get('am_tracks', [])
@@ -611,8 +685,9 @@ def run_telegram_bot(cfg: dict) -> None:
     _init_loggers()
     _ensure_job_worker()
 
-    # Restore any pending states that survived the restart
+    # Restore any pending states and queued jobs that survived the restart
     pending_matches.update(_load_pending())
+    _resume_saved_jobs(bot_token)
     log_activity(f'Bot started (DM mode, owner={owner_chat_id}). {len(pending_matches)} pending state(s) restored.')
     print(f'  🤖  Telegram bot polling started (DM owner={owner_chat_id})… ({len(pending_matches)} pending state(s) restored)')
 
@@ -665,6 +740,9 @@ def run_telegram_bot(cfg: dict) -> None:
                         continue
 
                     tg_answer_callback(bot_token, cq_id)
+                    if data.startswith('amyt:'):
+                        _handle_am_youtube_fallback(bot_token, chat_id, from_uid, msg_id, data)
+                        continue
                     handle_selection_reply(bot_token, chat_id, from_uid, msg_id, data, is_callback=True)
                     continue
 
@@ -872,7 +950,7 @@ def _do_create_playlist(bot_token: str, chat_id: int, msg_id: int,
         tg_send(bot_token, chat_id, f'✅ Created playlist *{name}*!')
         if yt_tracks:
             n = len(yt_tracks)
-            _JOB_QUEUE.put({
+            _enqueue_job({
                 'bot_token': bot_token, 'chat_id': chat_id,
                 'tracks': yt_tracks, 'card': card, 'raw_message': raw_message,
             })
@@ -881,7 +959,7 @@ def _do_create_playlist(bot_token: str, chat_id: int, msg_id: int,
                     f'_(Download & upload running in background)_')
         elif am_pending_tracks:
             n = len(am_pending_tracks)
-            _JOB_QUEUE.put({
+            _enqueue_job({
                 'bot_token': bot_token, 'chat_id': chat_id,
                 'am_pending_tracks': am_pending_tracks, 'card': card, 'raw_message': raw_message,
             })
@@ -890,7 +968,7 @@ def _do_create_playlist(bot_token: str, chat_id: int, msg_id: int,
                     f'_(Download & upload running in background)_')
         elif am_tracks:
             n = len(am_tracks)
-            _JOB_QUEUE.put({
+            _enqueue_job({
                 'bot_token': bot_token, 'chat_id': chat_id,
                 'tracks': [], 'am_tracks': am_tracks, 'card': card, 'raw_message': raw_message,
             })
@@ -1229,7 +1307,7 @@ def _handle_playlist_choose_reply(bot_token: str, chat_id: int, from_uid: int,
         _save_pending()
         if yt_tracks:
             n = len(yt_tracks)
-            _JOB_QUEUE.put({
+            _enqueue_job({
                 'bot_token': bot_token, 'chat_id': chat_id,
                 'tracks': yt_tracks, 'card': card, 'raw_message': raw_msg,
             })
@@ -1238,7 +1316,7 @@ def _handle_playlist_choose_reply(bot_token: str, chat_id: int, from_uid: int,
                     f'_(Download & upload running in background)_')
         elif am_pending_tracks:
             n = len(am_pending_tracks)
-            _JOB_QUEUE.put({
+            _enqueue_job({
                 'bot_token': bot_token, 'chat_id': chat_id,
                 'am_pending_tracks': am_pending_tracks, 'card': card, 'raw_message': raw_msg,
             })
@@ -1247,7 +1325,7 @@ def _handle_playlist_choose_reply(bot_token: str, chat_id: int, from_uid: int,
                     f'_(Download & upload running in background)_')
         elif am_tracks:
             n = len(am_tracks)
-            _JOB_QUEUE.put({
+            _enqueue_job({
                 'bot_token': bot_token, 'chat_id': chat_id,
                 'tracks': [], 'am_tracks': am_tracks, 'card': card, 'raw_message': raw_msg,
             })
@@ -1312,7 +1390,7 @@ def _handle_playlist_choose_reply(bot_token: str, chat_id: int, from_uid: int,
             _save_pending()
             if yt_tracks:
                 n = len(yt_tracks)
-                _JOB_QUEUE.put({
+                _enqueue_job({
                     'bot_token': bot_token, 'chat_id': chat_id,
                     'tracks': yt_tracks, 'card': card, 'raw_message': raw_msg,
                 })
@@ -1321,7 +1399,7 @@ def _handle_playlist_choose_reply(bot_token: str, chat_id: int, from_uid: int,
                         f'_(Download & upload running in background)_')
             elif am_pending_tracks:
                 n = len(am_pending_tracks)
-                _JOB_QUEUE.put({
+                _enqueue_job({
                     'bot_token': bot_token, 'chat_id': chat_id,
                     'am_pending_tracks': am_pending_tracks, 'card': card, 'raw_message': raw_msg,
                 })
@@ -1330,7 +1408,7 @@ def _handle_playlist_choose_reply(bot_token: str, chat_id: int, from_uid: int,
                         f'_(Download & upload running in background)_')
             elif am_tracks:
                 n = len(am_tracks)
-                _JOB_QUEUE.put({
+                _enqueue_job({
                     'bot_token': bot_token, 'chat_id': chat_id,
                     'tracks': [], 'am_tracks': am_tracks, 'card': card, 'raw_message': raw_msg,
                 })
@@ -2096,7 +2174,7 @@ def _handle_audiobook_reply(bot_token: str, chat_id: int, from_uid: int,
         existing = pending.get('existing_card') if low == 'ab_add' else None
         _clear()
         ahead = _JOB_QUEUE.qsize() + (1 if _JOB_QUEUE.unfinished_tasks else 0)
-        _JOB_QUEUE.put({
+        _enqueue_job({
             'bot_token': bot_token, 'chat_id': chat_id,
             'audiobook': book, 'card': existing, 'create_name': book['name'],
         })
@@ -2111,9 +2189,10 @@ def _handle_audiobook_reply(bot_token: str, chat_id: int, from_uid: int,
                 reply_to=msg_id)
 
 
-class _AudiobookProgress:
-    """One Telegram message edited in place, throttled so a long book
-    doesn't hit Telegram's edit rate limits."""
+class _ProgressMessage:
+    """One Telegram message edited in place, throttled so long jobs
+    (audiobooks, Apple Music downloads) don't hit Telegram's edit rate
+    limits."""
     MIN_INTERVAL = 3.0
 
     def __init__(self, bot_token: str, chat_id: int, header: str):
@@ -2183,7 +2262,7 @@ def _process_audiobook_job(job: dict) -> None:
         return
 
     log_activity(f'audiobook job start  book={book["path"]!r}  files={len(files)}')
-    progress = _AudiobookProgress(bot_token, chat_id, f'📚 {_b(name)}')
+    progress = _ProgressMessage(bot_token, chat_id, f'📚 {_b(name)}')
 
     room = audiobooks.YOTO_MAX_CARD_TRACKS
     if card:
@@ -2473,7 +2552,7 @@ def _handle_yt_batch_confirm_reply(bot_token: str, chat_id: int, from_uid: int,
     del pending_matches[key]
     _save_pending()
     n = len(yt_tracks)
-    _JOB_QUEUE.put({
+    _enqueue_job({
         'bot_token': bot_token, 'chat_id': chat_id,
         'tracks': yt_tracks, 'card': card, 'raw_message': raw_msg,
     })
@@ -2516,7 +2595,7 @@ def _handle_yt_batch_select_reply(bot_token: str, chat_id: int, from_uid: int,
         del pending_matches[key]
         _save_pending()
         n = len(yt_tracks)
-        _JOB_QUEUE.put({
+        _enqueue_job({
             'bot_token': bot_token, 'chat_id': chat_id,
             'tracks': yt_tracks, 'card': card, 'raw_message': raw_msg,
         })
@@ -2830,301 +2909,226 @@ def am_search(query: str, offset: int = 0):
         return None
 
 
-def _am_get_location(track_id: str, verbose: bool = False) -> Optional[str]:
-    """Return the local POSIX path of a Music track, or None if not downloaded."""
+class AMError(RuntimeError):
+    """An Apple Music download/copy step failed. The message is shown to
+    the user as-is, so keep it plain."""
+
+
+# Every Music.app and filesystem step below has a hard deadline, so the
+# single job worker can never hang on one (it once sat for an hour in an
+# unbounded ~/Music glob blocked on a macOS privacy prompt).
+AM_DOWNLOAD_TIMEOUT  = 300   # seconds for Music.app to finish a cloud download
+AM_POLL_INTERVAL     = 3
+AM_PROGRESS_EVERY    = 30
+AM_OSASCRIPT_TIMEOUT = 20
+AM_COPY_TIMEOUT      = 90
+
+_AM_PERMISSION_HELP = (
+    'macOS is blocking access to the Music library. On the Mac, click Allow on the '
+    'prompt about Python accessing your music/media library — or turn Python on in '
+    'System Settings → Privacy & Security → Media & Apple Music (or Full Disk Access) — '
+    'then try again.'
+)
+
+
+def _run_bounded(cmd: list, timeout: float) -> subprocess.CompletedProcess:
+    """subprocess.run with a deadline that can't itself hang: a child stuck
+    in a macOS privacy (TCC) wait is killed, and if it won't die within 5s
+    we stop waiting for it rather than block the caller."""
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def _osascript(script: str, timeout: float = AM_OSASCRIPT_TIMEOUT) -> tuple:
+    """(stdout, stderr, returncode); raises AMError if Music doesn't answer."""
+    try:
+        r = _run_bounded(['osascript', '-e', script], timeout)
+    except subprocess.TimeoutExpired:
+        raise AMError(f'Music didn\'t answer within {int(timeout)}s — it may be showing '
+                      'a dialog on the Mac.') from None
+    return r.stdout.strip(), r.stderr.strip(), r.returncode
+
+
+def _am_track_ref(track_id) -> str:
     try:
         tid = int(track_id)
     except (TypeError, ValueError):
-        _activity_logger.info(f'am_location: invalid track_id {track_id!r}')
-        return None
-    # Ask for both location and iCloud status in one call so we can log both
-    script = (
+        raise AMError(f'Invalid Apple Music track id {track_id!r}.') from None
+    return f'(first track of library playlist 1 whose database id is {tid})'
+
+
+def _am_get_location(track_id) -> tuple:
+    """(cloud_status, POSIX path or '') straight from Music.app.
+
+    Deliberately never stats or opens the file: the Music library folder is
+    privacy-protected, and touching it from this process can block on a
+    permission prompt. Music's `location` is only set once the file is local.
+    """
+    out, err, rc = _osascript(
         'tell application "Music"\n'
-        '    set t to (first track of library playlist 1 whose database id is '
-        + str(tid) + ')\n'
-        '    set cloudStatus to "unknown"\n'
+        f'    set t to {_am_track_ref(track_id)}\n'
+        '    set cs to "unknown"\n'
         '    try\n'
-        '        set cloudStatus to cloud status of t as string\n'
+        '        set cs to cloud status of t as string\n'
         '    end try\n'
-        '    set locPath to ""\n'
+        '    set p to ""\n'
         '    try\n'
-        '        if location of t is not missing value then\n'
-        '            set locPath to POSIX path of (location of t)\n'
-        '        end if\n'
+        '        if location of t is not missing value then set p to POSIX path of (location of t)\n'
         '    end try\n'
-        '    return cloudStatus & "|||" & locPath\n'
+        '    return cs & "|||" & p\n'
         'end tell'
     )
-    try:
-        r = subprocess.run(['osascript', '-e', script],
-                           capture_output=True, text=True, timeout=15)
-        raw = r.stdout.strip()
-        stderr = r.stderr.strip()
-        parts = raw.split('|||', 1)
-        cloud_status = parts[0].strip() if parts else 'unknown'
-        path = parts[1].strip() if len(parts) > 1 else ''
-        if verbose:
-            exists = Path(path).exists() if path else False
-            _activity_logger.info(f'am_location [{track_id}]: cloud={cloud_status!r} path={path!r} exists={exists} stderr={stderr!r}')
-        if path and Path(path).exists():
-            return path
-        return None
-    except Exception as e:
-        _activity_logger.info(f'am_location error: {e}')
-        return None
+    if rc != 0:
+        raise AMError(f'Music couldn\'t look up that track: {err[:150]}')
+    cloud, _, path = out.partition('|||')
+    return cloud.strip() or 'unknown', path.strip()
 
 
 def _am_stop_and_unmute() -> None:
-    """Stop Music playback and restore its volume to 100."""
-    script = (
-        'tell application "Music"\n'
-        '    try\n'
-        '        stop\n'
-        '    end try\n'
-        '    try\n'
-        '        set sound volume to 100\n'
-        '    end try\n'
-        'end tell'
-    )
+    """Stop Music playback and restore its volume (after the play fallback)."""
     try:
-        subprocess.run(['osascript', '-e', script],
-                       capture_output=True, text=True, timeout=10)
-        _activity_logger.info('am_download: stopped Music and restored volume')
-    except Exception as e:
-        _activity_logger.info(f'am_stop_and_unmute error: {e}')
+        _osascript('tell application "Music"\n'
+                   '    try\n        stop\n    end try\n'
+                   '    try\n        set sound volume to 100\n    end try\n'
+                   'end tell', timeout=10)
+        log_activity('am_download: stopped Music and restored volume')
+    except AMError as e:
+        log_error(f'am_stop_and_unmute: {e}')
 
 
-def _am_cloud_status(track_id: str) -> str:
-    """Return the current cloud status for a Music track, or 'unknown' on error."""
-    try:
-        tid = int(track_id)
-    except (TypeError, ValueError):
-        return 'unknown'
-    script = (
-        'tell application "Music"\n'
-        '    set t to (first track of library playlist 1 whose database id is '
-        + str(tid) + ')\n'
-        '    set cs to "unknown"\n'
-        '    try\n'
-        '        set cs to cloud status of t as string\n'
-        '    end try\n'
-        '    return cs\n'
-        'end tell'
-    )
-    try:
-        r = subprocess.run(['osascript', '-e', script],
-                           capture_output=True, text=True, timeout=15)
-        return r.stdout.strip() or 'unknown'
-    except Exception as e:
-        print(f'  am_cloud_status error: {e}')
-        return 'unknown'
+def am_download(track_id: str, title: str = '', artist: str = '',
+                on_progress=None) -> str:
+    """Make sure a library track is local and return its POSIX path.
 
-
-def _am_glob_file(title: str, artist: str = '') -> Optional[str]:
-    """Search ~/Music/ recursively for a downloaded file matching title+artist."""
-    if not title:
-        return None
-    # Search all of ~/Music/ so we catch moved/relocated libraries too
-    search_root = Path.home() / 'Music'
-    if not search_root.exists():
-        return None
-    safe_title = re.sub(r'[^\w\s]', '', title).strip()[:50]
-    if not safe_title:
-        return None
-    safe_artist = re.sub(r'[^\w\s]', '', artist).strip()[:40] if artist else ''
-
-    # Build progressively shorter title variants: full name → separator prefix → first word.
-    # Needed because Music.app track names often include extra words not in the filename
-    # (e.g. "Dela I Think I Know Why…" → filename is just "Dela.m4a").
-    title_variants: list[str] = [safe_title]
-    for sep in (' - ', ' (', ': '):
-        if sep in safe_title:
-            shorter = safe_title.split(sep)[0].strip()
-            if shorter and shorter not in title_variants:
-                title_variants.append(shorter)
-    first_word = safe_title.split()[0] if safe_title.split() else ''
-    if first_word and first_word not in title_variants:
-        title_variants.append(first_word)
-
-    _activity_logger.info(f'am_glob_file: searching {search_root} for {title_variants!r} ({safe_artist!r})')
-
-    def _best_hit(hits: list) -> Optional[str]:
-        if safe_artist:
-            artist_hits = [h for h in hits if safe_artist.lower() in str(h).lower()]
-            if artist_hits:
-                return str(artist_hits[0])
-        return str(hits[0]) if hits else None
-
-    for variant in title_variants:
-        for ext in ('m4a', 'm4p', 'mp3', 'aac'):
-            hits = list(search_root.glob(f'**/*{variant}*.{ext}'))
-            hit = _best_hit(hits)
-            if hit:
-                _activity_logger.info(f'am_glob_file: match via variant {variant!r} → {hit}')
-                return hit
-
-    _activity_logger.info(f'am_glob_file: no match found for {title_variants!r}')
-    return None
-
-
-def am_download(track_id: str, title: str = '', artist: str = '') -> Optional[str]:
+    Uses Music's `download` command (from its scripting dictionary:
+    "download a cloud track or playlist") for iCloud/Match tracks, then polls
+    Music's `location` until the file lands. Falls back to a muted play/stop
+    if `download` errors. on_progress(text) is called about every
+    AM_PROGRESS_EVERY seconds while waiting. Raises AMError on failure or
+    after AM_DOWNLOAD_TIMEOUT.
     """
-    Trigger a Music.app download and return the local POSIX path once the file appears.
-
-    Primary trigger: AppleScript `startdownload t`.
-    Fallback trigger (if startdownload errors): muted play+stop, which forces buffering.
-    Polls both Music.app's location property and the filesystem for up to 10 minutes.
-    Returns None if the download fails or times out.
-    """
-    try:
-        tid = int(track_id)
-    except (TypeError, ValueError):
-        _activity_logger.info(f'am_download: invalid track_id {track_id!r}')
-        return None
-
-    # Step 1 — check if already local, collect metadata, trigger download.
-    # Uses startdownload (correct Music.app command); falls back to muted play+stop.
-    trigger_script = (
+    ref = _am_track_ref(track_id)
+    out, err, rc = _osascript(
         'tell application "Music"\n'
-        '    set t to (first track of library playlist 1 whose database id is '
-        + str(tid) + ')\n'
-        '    set tName to name of t\n'
-        '    set tArtist to ""\n'
+        f'    set t to {ref}\n'
         '    try\n'
-        '        set tArtist to artist of t\n'
-        '    end try\n'
-        '    set cs to "unknown"\n'
-        '    try\n'
-        '        set cs to cloud status of t as string\n'
+        '        if location of t is not missing value then return "local|||" & POSIX path of (location of t)\n'
         '    end try\n'
         '    try\n'
-        '        if location of t is not missing value then\n'
-        '            return "local|||" & POSIX path of (location of t) & "|||" & cs & "|||" & tName & "|||" & tArtist\n'
-        '        end if\n'
+        '        download t\n'
+        '        return "download|||"\n'
+        '    on error errMsg number errNum\n'
+        '        return "error|||" & errNum & " " & errMsg\n'
         '    end try\n'
-        '    set triggerMethod to "none"\n'
-        '    try\n'
-        '        startdownload t\n'
-        '        set triggerMethod to "startdownload"\n'
-        '    end try\n'
-        '    if triggerMethod is "none" then\n'
-        '        try\n'
-        '            set sound volume to 0\n'
-        '            set rating of t to rating of t\n'
-        '            play t\n'
-        '            delay 3\n'
-        '            stop\n'
-        '            set sound volume to 100\n'
-        '            set triggerMethod to "playStop"\n'
-        '        end try\n'
-        '    end if\n'
-        '    return "downloading|||" & cs & "|||" & tName & "|||" & tArtist & "|||" & triggerMethod\n'
         'end tell'
     )
+    log_activity(f'am_download trigger [{track_id}]: rc={rc} out={out[:160]!r} stderr={err[:160]!r}')
+    if rc != 0:
+        raise AMError(f'Music couldn\'t start the download: {err[:150]}')
+    status, _, detail = out.partition('|||')
+    if status == 'local' and detail:
+        return detail
+
+    used_play_fallback = False
+    if status == 'error':
+        log_activity(f'am_download [{track_id}]: download command failed ({detail[:150]}) — trying muted play')
+        out, err, rc = _osascript(
+            'tell application "Music"\n'
+            f'    set t to {ref}\n'
+            '    set sound volume to 0\n'
+            '    play t\n'
+            '    delay 3\n'
+            '    stop\n'
+            '    set sound volume to 100\n'
+            'end tell', timeout=AM_OSASCRIPT_TIMEOUT + 5)
+        used_play_fallback = True
+        if rc != 0:
+            _am_stop_and_unmute()
+            raise AMError(f'Music couldn\'t download this track ({detail[:120]}).')
+
+    start = last_note = time.monotonic()
     try:
-        r = subprocess.run(['osascript', '-e', trigger_script],
-                           capture_output=True, text=True, timeout=30)
-        raw = r.stdout.strip()
-        stderr = r.stderr.strip()
-        _activity_logger.info(f'am_download trigger [{track_id}]: raw={raw!r} stderr={stderr!r}')
-        parts = raw.split('|||')
-        status_token = parts[0] if parts else ''
-        if status_token == 'local':
-            loc = parts[1] if len(parts) > 1 else ''
-            if loc and Path(loc).exists():
-                _activity_logger.info(f'am_download [{track_id}]: already local → {loc}')
-                return loc
-            _activity_logger.info(f'am_download [{track_id}]: location returned but file absent, polling…')
-        elif status_token == 'downloading':
-            initial_cloud = parts[1] if len(parts) > 1 else 'unknown'
-            if not title and len(parts) > 2:
-                title = parts[2]
-            if not artist and len(parts) > 3:
-                artist = parts[3]
-            trigger_method = parts[4] if len(parts) > 4 else 'unknown'
-            _activity_logger.info(f'am_download [{track_id}]: triggered via {trigger_method!r}, '
-                                  f'cloud={initial_cloud!r} title={title!r} artist={artist!r}')
-        else:
-            _activity_logger.info(f'am_download [{track_id}]: unexpected trigger response {raw!r}, proceeding to poll')
-    except Exception as e:
-        _activity_logger.info(f'am_download trigger error: {e}')
-        return None
-
-    # Step 2 — poll for up to 10 minutes.
-    # Log before each sleep so the activity log shows trigger results immediately.
-    _activity_logger.info(f'am_download [{track_id}]: starting poll loop '
-                          f'(title={title!r} artist={artist!r})…')
-    deadline = time.time() + 600
-    poll = 0
-    found_path = None
-    last_loc_result = None
-    last_fs_result = None
-    while time.time() < deadline:
-        poll += 1
-        elapsed = (poll - 1) * 3
-        _activity_logger.info(f'am_download [{track_id}]: poll {poll} ({elapsed}s) — checking…')
-
-        loc_path = _am_get_location(track_id, verbose=True)
-        last_loc_result = loc_path
-        if loc_path:
-            _activity_logger.info(f'am_download [{track_id}]: Music.app location ready '
-                                  f'after {elapsed}s → {loc_path}')
-            found_path = loc_path
-            break
-
-        fs_path = _am_glob_file(title, artist)
-        last_fs_result = fs_path
-        if fs_path:
-            _activity_logger.info(f'am_download [{track_id}]: filesystem hit after {elapsed}s → {fs_path}')
-            found_path = fs_path
-            break
-
-        # Check iTunes Match temp folder so we know a download IS in flight even
-        # before Music.app moves the file to its final library location.
-        # Active downloads land at: ~/Music/Music/Media.localized/Downloads-Music/<Name>.tmp/download.m4a
-        if title:
-            _fw_parts = re.sub(r'[^\w\s]', '', title).strip().split()
-            _fw = _fw_parts[0] if _fw_parts else ''
-            if _fw:
-                _dl_dir = Path.home() / 'Music/Music/Media.localized/Downloads-Music'
-                if _dl_dir.exists():
-                    _tmp_dirs = [d for d in _dl_dir.iterdir()
-                                 if d.is_dir() and d.name.endswith('.tmp')
-                                 and _fw.lower() in d.name.lower()]
-                    if _tmp_dirs:
-                        _activity_logger.info(
-                            f'am_download [{track_id}]: temp folder detected '
-                            f'{_tmp_dirs[0].name!r} — download in progress, continuing to poll…')
-
-        _activity_logger.info(f'am_download [{track_id}]: poll {poll} ({elapsed}s): no file yet — sleeping 3s')
-        if time.time() < deadline:
-            time.sleep(3)
-
-    # Always stop Music and restore volume before returning
-    _am_stop_and_unmute()
-
-    if found_path:
-        return found_path
-
-    # Timeout — emit diagnostic info so we can see exactly what Music.app and the
-    # filesystem reported on the last poll
-    _activity_logger.info(f'am_download [{track_id}]: timed out after {poll} polls (~{(poll - 1) * 3}s)')
-    _activity_logger.info(f'am_download [{track_id}]: last _am_get_location={last_loc_result!r}')
-    _activity_logger.info(f'am_download [{track_id}]: last _am_glob_file={last_fs_result!r}')
-    sample = list((Path.home() / 'Music').rglob('*.m4a'))[:5]
-    _activity_logger.info(f'am_download [{track_id}]: ~/Music *.m4a sample: {[str(p) for p in sample]}')
-    return None
+        while True:
+            cloud, path = _am_get_location(track_id)
+            if path:
+                log_activity(f'am_download [{track_id}]: local after {int(time.monotonic() - start)}s → {path}')
+                return path
+            now = time.monotonic()
+            if now - start >= AM_DOWNLOAD_TIMEOUT:
+                raise AMError(f'Apple Music didn\'t finish downloading within '
+                              f'{AM_DOWNLOAD_TIMEOUT // 60} minutes (iCloud status: {cloud}).')
+            if on_progress and now - last_note >= AM_PROGRESS_EVERY:
+                last_note = now
+                on_progress(f'⬇️ Still downloading from Apple Music ({int(now - start)}s)…')
+            time.sleep(AM_POLL_INTERVAL)
+    finally:
+        if used_play_fallback:
+            _am_stop_and_unmute()
 
 
 def am_copy_to_temp(source_path: str, title: str, artist: str = '') -> str:
-    """Copy a Music-app file into TEMP_DIR and return the new path."""
+    """Copy a Music-library file into TEMP_DIR and return the new path.
+
+    The copy runs in a killable child process with a deadline: reading the
+    Music library can block indefinitely on a macOS privacy prompt, and that
+    must fail this one track rather than freeze the job queue."""
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
     src  = Path(source_path)
     name = f'{artist} - {title}' if artist else title
-    safe = re.sub(r'[^\w\s\-]', '', name)[:80].strip()
+    safe = re.sub(r'[^\w\s\-]', '', name)[:80].strip() or 'track'
     dest = TEMP_DIR / f'{safe}{src.suffix}'
-    shutil.copy2(str(src), str(dest))
+    try:
+        r = _run_bounded(['/bin/cp', str(src), str(dest)], AM_COPY_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        dest.unlink(missing_ok=True)
+        log_error(f'am_copy_to_temp: cp timed out after {AM_COPY_TIMEOUT}s  src={source_path!r}')
+        raise AMError(f'Copying from the Music library timed out. {_AM_PERMISSION_HELP}') from None
+    if r.returncode != 0 or not dest.exists():
+        dest.unlink(missing_ok=True)
+        err = r.stderr.strip()
+        log_error(f'am_copy_to_temp: cp failed rc={r.returncode}  src={source_path!r}  err={err[:200]}')
+        if 'not permitted' in err.lower():
+            raise AMError(_AM_PERMISSION_HELP)
+        raise AMError(f'Couldn\'t copy the file from the Music library: {err[:150]}')
     return str(dest)
+
+
+# Pending "try YouTube instead" offers, keyed by a short id carried in the
+# button's callback data. Kept off pending_matches so offering one never
+# clobbers a selection he's in the middle of.
+_AM_FALLBACKS: dict = {}
+
+
+def _offer_am_youtube_fallback(bot_token: str, chat_id: int, title: str,
+                               artist: str, playlist: str) -> None:
+    fid = uuid.uuid4().hex[:8]
+    _AM_FALLBACKS[fid] = {'query': f'{title} {artist}'.strip(), 'playlist': playlist}
+    while len(_AM_FALLBACKS) > 50:
+        _AM_FALLBACKS.pop(next(iter(_AM_FALLBACKS)))
+    tg_send_keyboard(bot_token, chat_id,
+                     f'Want me to get {_b(title)} from YouTube instead?',
+                     [[('📺 Try YouTube', f'amyt:{fid}')]])
+
+
+def _handle_am_youtube_fallback(bot_token: str, chat_id: int, from_uid: int,
+                                msg_id: int, data: str) -> None:
+    fb = _AM_FALLBACKS.pop(data[len('amyt:'):], None)
+    if not fb:
+        tg_send(bot_token, chat_id, '⏱️ That button has expired — send /find again.')
+        return
+    log_activity(f'am youtube fallback  query={fb["query"]!r}  playlist={fb["playlist"]!r}')
+    _do_youtube_search(bot_token, chat_id, from_uid, msg_id, fb['query'], fb['playlist'],
+                       f'/find {fb["query"]} | {fb["playlist"]}')
 
 
 # ── YouTube helpers (yt-dlp required) ─────────────────────────────────────
@@ -3780,7 +3784,7 @@ def _handle_yt_playlist_tracks_reply(bot_token: str, chat_id: int, from_uid: int
             card = find_card_exact(pl, cards)
             if card:
                 n = len(chosen_tracks)
-                _JOB_QUEUE.put({
+                _enqueue_job({
                     'bot_token': bot_token, 'chat_id': chat_id,
                     'tracks': chosen_tracks, 'card': card, 'raw_message': raw,
                 })
@@ -4020,7 +4024,7 @@ def _handle_am_confirm_reply(bot_token: str, chat_id: int, from_uid: int,
             card = find_card_exact(pl, cards)
             if card:
                 n = len(chosen)
-                _JOB_QUEUE.put({
+                _enqueue_job({
                     'bot_token': bot_token, 'chat_id': chat_id,
                     'am_pending_tracks': chosen, 'card': card, 'raw_message': raw,
                 })
@@ -4131,37 +4135,7 @@ def _handle_am_confirm_reply(bot_token: str, chat_id: int, from_uid: int,
                 reply_to=msg_id)
         return
 
-    del pending_matches[key]
-    _save_pending()
-    track = tracks[idx]
-    _CLOUD_ONLY_STATUSES = {'matched', 'purchased', 'uploaded', 'subscription'}
-    cloud_status = track.get('cloud_status', '')
-    if cloud_status in _CLOUD_ONLY_STATUSES:
-        tg_send(bot_token, chat_id,
-                '☁️ Track is in your iTunes Match library — downloading now (may take a minute)…')
-    else:
-        tg_send(bot_token, chat_id,
-                f'⬇️ Downloading *{track["title"]}* — {track["artist"]} from iTunes Match…\n'
-                f'_(May take up to 10 minutes for large files)_')
-
-    path = am_download(track['id'], title=track.get('title', ''), artist=track.get('artist', ''))
-    if not path:
-        tg_send(bot_token, chat_id,
-                '⚠️ Download timed out for this track. Falling back to YouTube…')
-        _do_youtube_search(bot_token, chat_id, from_uid, msg_id,
-                           f'{track["title"]} {track["artist"]}', pl, raw)
-        return
-
-    try:
-        local_path = am_copy_to_temp(path, track['title'], track['artist'])
-    except Exception as e:
-        tg_send(bot_token, chat_id, f'❌ Could not copy file: `{e}`', reply_to=msg_id)
-        return
-
-    tg_send(bot_token, chat_id,
-            f'✅ Got *{track["title"]}* → `{local_path}`')
-    _finish_find(bot_token, chat_id, from_uid, msg_id,
-                 local_path, track['title'], pl, raw)
+    # Anything else (typed text) — stay silent; the buttons drive this step.
 
 
 def _handle_youtube_pick_reply(bot_token: str, chat_id: int, from_uid: int,
@@ -4216,7 +4190,7 @@ def _handle_youtube_multiselect_reply(bot_token: str, chat_id: int, from_uid: in
             card = find_card_exact(pl, cards)
             if card:
                 n = len(yt_tracks)
-                _JOB_QUEUE.put({
+                _enqueue_job({
                     'bot_token': bot_token, 'chat_id': chat_id,
                     'tracks': yt_tracks, 'card': card, 'raw_message': raw,
                 })
