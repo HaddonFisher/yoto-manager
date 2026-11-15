@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8E%A7%3C/text%3E%3C/svg%3E">
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>🎧 Yoto Manager — Elijah &amp; Lev</title>
@@ -1029,6 +1030,9 @@
       <button class="btn btn-primary" onclick="startAuth()">
         Connect to Yoto →
       </button>
+      <button id="saved-signin-btn" class="btn" style="display:none; margin-top:8px; width:100%;" onclick="useSavedSignIn()">
+        Use Minilith's saved sign-in
+      </button>
       <div id="auth-error" class="error-msg" style="display:none;"></div>
       <div class="auth-footer">
         <span>New to Yoto? <a href="https://yotoplay.com" target="_blank" rel="noopener">yotoplay.com</a></span>
@@ -1294,9 +1298,15 @@ window.addEventListener('DOMContentLoaded', async () => {
     await handleCallback();
     return;
   }
+  if (!state.token && !localStorage.getItem('yoto_signed_out')) {
+    const t = await fetchServerToken();
+    if (t) adoptToken(t);
+  }
   if (state.token) {
     showApp();
     loadLibrary();
+  } else {
+    showSavedSignInOption();
   }
 });
 
@@ -1305,59 +1315,86 @@ window.addEventListener('DOMContentLoaded', async () => {
    https://yoto.dev/authentication/browser-auth/
 ════════════════════════════════════════════ */
 
-// Generate a PKCE code verifier + SHA-256 challenge using Web Crypto
-async function generatePKCE() {
-  const array = new Uint8Array(32);
-  crypto.getRandomValues(array);
-  const verifier = btoa(String.fromCharCode(...array))
-    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
-
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
-  const challenge = btoa(String.fromCharCode(...new Uint8Array(digest)))
-    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
-
-  return { verifier, challenge };
-}
-
-// Random URL-safe string for the OAuth `state` CSRF token
-function randomState() {
-  const buf = new Uint8Array(16);
-  crypto.getRandomValues(buf);
-  return btoa(String.fromCharCode(...buf))
-    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
-}
-
+// PKCE (verifier, S256 challenge, state) and the authorize URL come from the
+// server (/local/auth/start): crypto.subtle only exists in secure contexts
+// (HTTPS or localhost), so it's missing when this page is opened over the LAN.
 async function startAuth() {
   const clientId = document.getElementById('client-id-input').value.trim();
   if (!clientId) { showAuthError('Please enter your Client ID.'); return; }
   hideAuthError();
 
-  // Show redirecting state
+  const backToForm = () => {
+    document.getElementById('step-redirecting').style.display = 'none';
+    document.getElementById('step-clientid').style.display = 'block';
+  };
   document.getElementById('step-clientid').style.display = 'none';
   document.getElementById('step-redirecting').style.display = 'block';
 
-  const { verifier, challenge } = await generatePKCE();
-  const redirectUri = window.location.origin + window.location.pathname;
-  const state       = randomState();
+  let data;
+  try {
+    const res = await fetch('/local/auth/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_id: clientId }),
+    });
+    data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      backToForm();
+      showAuthError(data.message || (data.error === 'client_id required'
+        ? 'That Client ID doesn\'t look right; check it at dashboard.yoto.dev.'
+        : `Couldn't start sign-in (${data.error || res.status}).`));
+      if (data.error === 'callback_not_allowed') showSavedSignInOption();
+      return;
+    }
+  } catch (err) {
+    backToForm();
+    showAuthError('Couldn\'t reach Yoto Manager on Minilith; is it running?');
+    return;
+  }
 
   // Persist PKCE state for after the redirect
-  sessionStorage.setItem('pkce_verifier',    verifier);
-  sessionStorage.setItem('pkce_client_id',   clientId);
-  sessionStorage.setItem('pkce_redirect_uri', redirectUri);
-  sessionStorage.setItem('pkce_state',       state);
+  sessionStorage.setItem('pkce_verifier',     data.verifier);
+  sessionStorage.setItem('pkce_client_id',    clientId);
+  sessionStorage.setItem('pkce_redirect_uri', data.redirect_uri);
+  sessionStorage.setItem('pkce_state',        data.state);
+  window.location.href = data.authorize_url;
+}
 
-  const params = new URLSearchParams({
-    audience:              'https://api.yotoplay.com',
-    scope:                 'offline_access user:content:view user:content:manage user:icons:manage',
-    response_type:         'code',
-    client_id:             clientId,
-    code_challenge:        challenge,
-    code_challenge_method: 'S256',
-    redirect_uri:          redirectUri,
-    state,
-  });
+// The sign-in Minilith already has (yoto_token.json, kept fresh by the dashboard
+// and the Telegram bot). Lets a LAN browser use the app without its own Yoto
+// sign-in, which Yoto only allows back to the addresses registered for the app.
+async function fetchServerToken() {
+  try {
+    const res = await fetch('/local/token', { cache: 'no-store' });
+    if (!res.ok) return null;
+    const t = await res.json();
+    return t && t.access_token && t.client_id ? t : null;
+  } catch { return null; }
+}
 
-  window.location.href = `https://login.yotoplay.com/authorize?${params}`;
+function adoptToken(t) {
+  state.token        = t.access_token;
+  state.refreshToken = t.refresh_token || null;
+  state.clientId     = t.client_id;
+  localStorage.setItem('yoto_token', t.access_token);
+  localStorage.setItem('yoto_client_id', t.client_id);
+  if (t.refresh_token) localStorage.setItem('yoto_refresh_token', t.refresh_token);
+  else localStorage.removeItem('yoto_refresh_token');
+  localStorage.removeItem('yoto_signed_out');
+}
+
+async function useSavedSignIn() {
+  const t = await fetchServerToken();
+  if (!t) { showAuthError('Minilith has no saved Yoto sign-in yet. Sign in once on Minilith at http://localhost:8765/.'); return; }
+  hideAuthError();
+  adoptToken(t);
+  showApp();
+  loadLibrary();
+}
+
+async function showSavedSignInOption() {
+  const btn = document.getElementById('saved-signin-btn');
+  if (btn) btn.style.display = (await fetchServerToken()) ? 'block' : 'none';
 }
 
 // Persist the current token to disk so the Telegram bot can use it.
@@ -1441,6 +1478,7 @@ async function handleCallback() {
       state.clientId    = clientId;
       localStorage.setItem('yoto_token',    data.access_token);
       localStorage.setItem('yoto_client_id', clientId);
+      localStorage.removeItem('yoto_signed_out');
       if (data.refresh_token) localStorage.setItem('yoto_refresh_token', data.refresh_token);
 
       persistTokenLocally(); // keep yoto_token.json fresh for the Telegram bot
@@ -1469,6 +1507,13 @@ async function handleCallback() {
 }
 
 async function refreshAccessToken() {
+  // Refresh tokens rotate: if the bot or another browser has already refreshed,
+  // ours is spent. Take Minilith's newer token instead of refreshing with it.
+  const saved = await fetchServerToken();
+  if (saved && saved.access_token !== state.token && saved.client_id === state.clientId) {
+    adoptToken(saved);
+    return true;
+  }
   if (!state.refreshToken || !state.clientId) return false;
   try {
     const res = await fetch(`${AUTH_BASE}/oauth/token`, {
@@ -1516,6 +1561,7 @@ async function promptCreatePlaylist() {
 }
 
 function logout() {
+  localStorage.setItem('yoto_signed_out', '1');  // don't auto-adopt Minilith's sign-in again here
   localStorage.removeItem('yoto_token');
   localStorage.removeItem('yoto_refresh_token');
   localStorage.removeItem('yoto_client_id');

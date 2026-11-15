@@ -11,6 +11,8 @@ Routes:
 
 import base64
 import datetime
+import hashlib
+import secrets
 import http.server
 import ipaddress
 import urllib.request
@@ -104,6 +106,77 @@ MAX_BODY_BYTES = 25 * 1024 * 1024
 
 
 
+# ── Yoto sign-in (authorization code + PKCE) ─────────────────────────
+# PKCE is generated here rather than in the browser: crypto.subtle (SHA-256) only
+# exists in secure contexts (HTTPS or localhost), so it's undefined when the
+# dashboard is opened over the LAN as http://minilith.local:8765.
+YOTO_AUTHORIZE = 'https://login.yotoplay.com/authorize'
+YOTO_AUDIENCE  = 'https://api.yotoplay.com'
+YOTO_SCOPE     = 'offline_access user:content:view user:content:manage user:icons:manage'
+_HOST_RE = re.compile(r'^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$')
+
+
+def _b64url(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+
+
+def _pkce_pair():
+    """(verifier, S256 challenge) per RFC 7636."""
+    verifier = _b64url(secrets.token_bytes(32))
+    return verifier, _b64url(hashlib.sha256(verifier.encode()).digest())
+
+
+def _redirect_uri_for_host(host: str):
+    """The dashboard's own URL as Yoto should redirect back to it, from the
+    request's Host header (lower-cased, as browsers report location.origin).
+    None if the header isn't a plain host[:port]."""
+    host = (host or '').strip()
+    if not _HOST_RE.match(host):
+        return None
+    return f'http://{host.lower()}/'
+
+
+def _authorize_url(client_id: str, redirect_uri: str, challenge: str, state: str) -> str:
+    return YOTO_AUTHORIZE + '?' + urllib.parse.urlencode({
+        'audience': YOTO_AUDIENCE,
+        'scope': YOTO_SCOPE,
+        'response_type': 'code',
+        'client_id': client_id,
+        'code_challenge': challenge,
+        'code_challenge_method': 'S256',
+        'redirect_uri': redirect_uri,
+        'state': state,
+    })
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _callback_allowed(authorize_url: str, timeout: float = 8):
+    """Ask Yoto's login server whether it accepts this authorize URL.
+    False only when it clearly says "Callback URL mismatch" (redirect_uri not in
+    the Yoto app's Allowed Callback URLs); True when it accepts it; None if we
+    couldn't tell (network trouble), in which case the browser just tries."""
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(urllib.request.Request(authorize_url, method='GET'), timeout=timeout):
+            return True
+    except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            return True  # redirected on to Yoto's login page: accepted
+        try:
+            body = e.read(20000).decode(errors='replace').lower()
+        except Exception:
+            body = ''
+        if 'callback url mismatch' in body or 'not in the list of allowed callback' in body:
+            return False
+        return None
+    except Exception:
+        return None
+
+
 def _is_lan_client(addr: str) -> bool:
     """True for loopback or private (home-LAN) addresses."""
     try:
@@ -119,6 +192,11 @@ class YotoHandler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path.split('?')[0] in ('/health', '/healthz'):
             self._send_health(); return
+        if self.path.split('?')[0] == '/favicon.ico':
+            self.send_response(204)
+            self.send_header('Cache-Control', 'max-age=86400')
+            self.end_headers()
+            return
         if self._try_local(): return
         if self._try_proxy(): return
         super().do_GET()
@@ -163,7 +241,7 @@ class YotoHandler(http.server.SimpleHTTPRequestHandler):
                 expected_alt = f'http://127.0.0.1:{self.server.server_address[1]}'
                 # Also allow the dashboard served from this host's LAN address
                 expected_host = f"http://{self.headers.get('Host', '')}"
-                if origin not in (expected, expected_alt, expected_host):
+                if origin.lower() not in (expected, expected_alt, expected_host.lower()):
                     self.send_error(403, 'Cross-origin request rejected')
                     return False
         return True
@@ -218,6 +296,46 @@ class YotoHandler(http.server.SimpleHTTPRequestHandler):
                     TOKEN_FILE.unlink()
                 self._send_json_response(200, b'{"ok":true}')
                 return True
+
+        # ── /local/auth/start ─────────────────────────────────
+        # Starts Yoto sign-in: PKCE verifier/challenge + state, made here (see
+        # _pkce_pair), and the authorize URL for this dashboard's own address.
+        # The browser keeps the verifier in sessionStorage for the callback.
+        if path == '/local/auth/start' and self.command == 'POST':
+            if not self._local_auth_ok(require_origin=True): return True
+            body = self._read_body_capped()
+            if body is None: return True
+            try:
+                payload = json.loads(body or b'{}')
+            except ValueError:
+                payload = None
+            client_id = payload.get('client_id') if isinstance(payload, dict) else None
+            if not isinstance(client_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,128}', client_id.strip()):
+                self._send_json_response(400, b'{"error":"client_id required"}')
+                return True
+            client_id = client_id.strip()
+            redirect_uri = _redirect_uri_for_host(self.headers.get('Host', ''))
+            if not redirect_uri:
+                self._send_json_response(400, b'{"error":"bad Host header"}')
+                return True
+            verifier, challenge = _pkce_pair()
+            state = _b64url(secrets.token_bytes(16))
+            url = _authorize_url(client_id, redirect_uri, challenge, state)
+            port = self.server.server_address[1]
+            if _callback_allowed(url) is False:
+                self._send_json_response(409, json.dumps({
+                    'error': 'callback_not_allowed',
+                    'redirect_uri': redirect_uri,
+                    'localhost_url': f'http://localhost:{port}/',
+                    'message': (f'Yoto won\'t send sign-ins back to {redirect_uri} yet. Add it to the '
+                                'Allowed Callback URLs of your app at dashboard.yoto.dev, or sign in '
+                                f'on Minilith itself at http://localhost:{port}/.'),
+                }).encode())
+                return True
+            self._send_json_response(200, json.dumps({
+                'authorize_url': url, 'verifier': verifier, 'state': state, 'redirect_uri': redirect_uri,
+            }).encode())
+            return True
 
         # ── /local/queue ──────────────────────────────────────
         if path == '/local/queue':
