@@ -2934,6 +2934,7 @@ class AMError(RuntimeError):
 AM_DOWNLOAD_TIMEOUT  = 300   # seconds for Music.app to finish a cloud download
 AM_POLL_INTERVAL     = 3
 AM_PROGRESS_EVERY    = 30
+AM_NUDGE_AFTER       = 60    # no file after this long → muted-play nudge
 AM_OSASCRIPT_TIMEOUT = 20
 AM_COPY_TIMEOUT      = 90
 
@@ -3008,16 +3009,129 @@ def _am_get_location(track_id) -> tuple:
     return cloud.strip() or 'unknown', path.strip()
 
 
-def _am_stop_and_unmute() -> None:
-    """Stop Music playback and restore its volume (after the play fallback)."""
+# ── Muted "nudge" ────────────────────────────────────────────────────────
+# Music sometimes accepts `download` for a matched/iCloud track and then
+# never fetches it. Starting playback forces the fetch, so after
+# AM_NUDGE_AFTER seconds with no file we play the track for a moment —
+# with Music muted for the whole time — and then put the player back as
+# we found it. Safety rules (this Mac also drives the TV):
+#   * never touch `sound volume` (AirPlay receivers can mirror it); use
+#     Music's `mute` instead, restored to its previous value afterwards;
+#   * never nudge while Music is sending audio to any AirPlay device other
+#     than this computer (checked again inside the play script itself);
+#   * never nudge while Music is already playing something.
+# If the restore step can't run, Music is left muted, never loud.
+
+_PID_RE = re.compile(r'^[0-9A-Fa-f]{1,32}$')
+
+
+def _am_player_snapshot() -> dict:
+    """Music's player state, mute, current track/position and any non-local
+    AirPlay outputs. Raises AMError if Music doesn't answer."""
+    out, err, rc = _osascript(
+        '-- yoto-manager: player snapshot\n'
+        'tell application "Music"\n'
+        '    set pState to player state as string\n'
+        '    set pMute to mute as string\n'
+        '    set pTrack to ""\n'
+        '    set pPos to 0\n'
+        '    try\n'
+        '        set pTrack to persistent ID of current track\n'
+        '        set pPos to player position\n'
+        '    end try\n'
+        '    set pAir to ""\n'
+        '    try\n'
+        '        repeat with d in (current AirPlay devices)\n'
+        '            if kind of d is not computer then set pAir to pAir & (name of d) & ", "\n'
+        '        end repeat\n'
+        '    on error\n'
+        '        set pAir to "an AirPlay output it couldn\'t check"\n'
+        '    end try\n'
+        '    return pState & "|||" & pMute & "|||" & pTrack & "|||" & (pPos as string) & "|||" & pAir\n'
+        'end tell'
+    )
+    if rc != 0:
+        raise AMError(f'Music couldn\'t report its player state: {err[:150]}')
+    parts = (out.split('|||') + [''] * 5)[:5]
     try:
-        _osascript('tell application "Music"\n'
-                   '    try\n        stop\n    end try\n'
-                   '    try\n        set sound volume to 100\n    end try\n'
-                   'end tell', timeout=10)
-        log_activity('am_download: stopped Music and restored volume')
+        pos = float(parts[3].strip().replace(',', '.') or 0)
+    except ValueError:
+        pos = 0.0
+    return {'state': parts[0].strip(), 'mute': parts[1].strip() == 'true',
+            'pid': parts[2].strip(), 'pos': pos,
+            'airplay': parts[4].strip().rstrip(',').strip()}
+
+
+def _am_restore_player(snap: dict) -> None:
+    """Stop the nudge and put Music back how it was: the previously paused
+    track at its old position, and the old mute setting. Mute is restored
+    last, so a failure part-way leaves Music silent rather than playing."""
+    pid = snap.get('pid', '')
+    resume = snap.get('state') == 'paused' and _PID_RE.match(pid or '')
+    script = ('-- yoto-manager: restore player\n'
+              'tell application "Music"\n'
+              '    try\n        stop\n    end try\n')
+    if resume:
+        script += ('    try\n'
+                   f'        set pt to (first track of library playlist 1 whose persistent ID is "{pid}")\n'
+                   '        play pt\n'
+                   '        pause\n'
+                   f'        set player position to {float(snap.get("pos") or 0):.1f}\n'
+                   '    end try\n')
+    script += f'    set mute to {"true" if snap.get("mute") else "false"}\n' \
+              'end tell'
+    try:
+        _, err, rc = _osascript(script, timeout=AM_OSASCRIPT_TIMEOUT)
+        if rc != 0:
+            log_error(f'am_restore_player: rc={rc} {err[:150]} — Music may be left muted')
+        else:
+            log_activity(f'am_nudge: restored Music (state={snap.get("state")} '
+                         f'mute={snap.get("mute")} resumed={bool(resume)})')
     except AMError as e:
-        log_error(f'am_stop_and_unmute: {e}')
+        log_error(f'am_restore_player: {e} — Music may be left muted')
+
+
+def _am_nudge(track_id) -> str:
+    """Briefly play the track, muted, to make Music fetch it. Returns '' if
+    it ran, or the reason it was skipped (shown to the user)."""
+    ref = _am_track_ref(track_id)
+    snap = _am_player_snapshot()
+    if snap['airplay']:
+        return f'Music is sending audio to {snap["airplay"]}'
+    if snap['state'] == 'playing':
+        return 'Music is already playing something on the Mac'
+    log_activity(f'am_nudge [{track_id}]: muted play (was state={snap["state"]} mute={snap["mute"]})')
+    try:
+        out, err, rc = _osascript(
+            '-- yoto-manager: muted nudge\n'
+            'tell application "Music"\n'
+            '    try\n'
+            '        set devs to current AirPlay devices\n'
+            '    on error\n'
+            '        return "airplay|||an AirPlay output it couldn\'t check"\n'
+            '    end try\n'
+            '    repeat with d in devs\n'
+            '        if kind of d is not computer then return "airplay|||" & (name of d)\n'
+            '    end repeat\n'
+            '    set mute to true\n'
+            '    if mute is not true then return "nomute|||"\n'
+            f'    set t to {ref}\n'
+            '    play t\n'
+            '    delay 3\n'
+            '    stop\n'
+            '    return "ok|||"\n'
+            'end tell', timeout=AM_OSASCRIPT_TIMEOUT)
+    finally:
+        _am_restore_player(snap)
+    status, _, detail = out.partition('|||')
+    if status == 'airplay':
+        return f'Music is sending audio to {detail.strip()}'
+    if status == 'nomute':
+        return 'Music couldn\'t be muted'
+    if rc != 0 or status != 'ok':
+        log_error(f'am_nudge [{track_id}]: rc={rc} out={out[:100]!r} err={err[:150]}')
+        return 'Music wouldn\'t play the track'
+    return ''
 
 
 def am_download(track_id: str, title: str = '', artist: str = '',
@@ -3026,8 +3140,9 @@ def am_download(track_id: str, title: str = '', artist: str = '',
 
     Uses Music's `download` command (from its scripting dictionary:
     "download a cloud track or playlist") for iCloud/Match tracks, then polls
-    Music's `location` until the file lands. Falls back to a muted play/stop
-    if `download` errors. on_progress(text) is called about every
+    Music's `location` until the file lands. If `download` errors, or no file
+    has landed after AM_NUDGE_AFTER seconds, nudges Music with a brief muted
+    play (see _am_nudge). on_progress(text) is called about every
     AM_PROGRESS_EVERY seconds while waiting. Raises AMError on failure or
     after AM_DOWNLOAD_TIMEOUT.
     """
@@ -3053,41 +3168,47 @@ def am_download(track_id: str, title: str = '', artist: str = '',
     if status == 'local' and detail:
         return detail
 
-    used_play_fallback = False
+    def nudge() -> str:
+        if on_progress:
+            on_progress('🔇 Nudging Music to fetch it (muted)…')
+        try:
+            reason = _am_nudge(track_id)
+        except AMError as e:
+            reason = str(e)
+        if reason:
+            log_activity(f'am_download [{track_id}]: nudge skipped — {reason}')
+        return reason
+
+    skipped = ''
+    nudged = False
     if status == 'error':
-        log_activity(f'am_download [{track_id}]: download command failed ({detail[:150]}) — trying muted play')
-        out, err, rc = _osascript(
-            'tell application "Music"\n'
-            f'    set t to {ref}\n'
-            '    set sound volume to 0\n'
-            '    play t\n'
-            '    delay 3\n'
-            '    stop\n'
-            '    set sound volume to 100\n'
-            'end tell', timeout=AM_OSASCRIPT_TIMEOUT + 5)
-        used_play_fallback = True
-        if rc != 0:
-            _am_stop_and_unmute()
-            raise AMError(f'Music couldn\'t download this track ({detail[:120]}).')
+        log_activity(f'am_download [{track_id}]: download command failed ({detail[:150]}) — nudging')
+        skipped, nudged = nudge(), True
+        if skipped:
+            raise AMError(f'Music couldn\'t download this track ({detail[:120]}), and I '
+                          f'didn\'t nudge it because {skipped[0].lower() + skipped[1:]}.')
 
     start = last_note = time.monotonic()
-    try:
-        while True:
-            cloud, path = _am_get_location(track_id)
-            if path:
-                log_activity(f'am_download [{track_id}]: local after {int(time.monotonic() - start)}s → {path}')
-                return path
-            now = time.monotonic()
-            if now - start >= AM_DOWNLOAD_TIMEOUT:
-                raise AMError(f'Apple Music didn\'t finish downloading within '
-                              f'{AM_DOWNLOAD_TIMEOUT // 60} minutes (iCloud status: {cloud}).')
-            if on_progress and now - last_note >= AM_PROGRESS_EVERY:
-                last_note = now
-                on_progress(f'⬇️ Still downloading from Apple Music ({int(now - start)}s)…')
-            time.sleep(AM_POLL_INTERVAL)
-    finally:
-        if used_play_fallback:
-            _am_stop_and_unmute()
+    while True:
+        cloud, path = _am_get_location(track_id)
+        if path:
+            log_activity(f'am_download [{track_id}]: local after {int(time.monotonic() - start)}s → {path}')
+            return path
+        now = time.monotonic()
+        if now - start >= AM_DOWNLOAD_TIMEOUT:
+            why = f' I didn\'t nudge it because {skipped[0].lower() + skipped[1:]}.' if skipped else ''
+            raise AMError(f'Apple Music didn\'t finish downloading within '
+                          f'{AM_DOWNLOAD_TIMEOUT // 60} minutes (iCloud status: {cloud}).{why}')
+        if not nudged and now - start >= AM_NUDGE_AFTER:
+            skipped, nudged = nudge(), True
+            last_note = time.monotonic()
+            if skipped and on_progress:
+                on_progress(f'⬇️ Still waiting — didn\'t nudge: {skipped}.')
+            continue
+        if on_progress and now - last_note >= AM_PROGRESS_EVERY:
+            last_note = now
+            on_progress(f'⬇️ Still downloading from Apple Music ({int(now - start)}s)…')
+        time.sleep(AM_POLL_INTERVAL)
 
 
 def am_copy_to_temp(source_path: str, title: str, artist: str = '') -> str:

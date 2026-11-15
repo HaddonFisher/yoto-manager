@@ -33,13 +33,23 @@ def _done(out='', err='', rc=0):
 
 
 class FakeMusic:
-    """Stands in for tb._run_bounded: answers osascript calls in order."""
+    """Stands in for tb._run_bounded: answers osascript calls by script kind.
 
-    def __init__(self, trigger, locations, cloud='matched'):
+    snapshot is Music's player state as the snapshot script reports it;
+    nudge_out is what the muted-play script returns; `fetch_after_nudge`
+    makes the file appear only once a nudge has run."""
+
+    def __init__(self, trigger, locations, cloud='matched', snapshot=None,
+                 nudge_out='ok|||', fetch_after_nudge=False):
         self.trigger = trigger              # stdout of the trigger script
         self.locations = list(locations)    # successive `location` answers ('' = not yet)
         self.cloud = cloud
+        self.snapshot = snapshot or {}
+        self.nudge_out = nudge_out
+        self.fetch_after_nudge = fetch_after_nudge
         self.scripts = []
+        self.kinds = []
+        self.fetched = False
 
     def __call__(self, cmd, timeout):
         if cmd[0] != 'osascript':
@@ -47,12 +57,31 @@ class FakeMusic:
         script = cmd[2]
         self.scripts.append(script)
         if 'download t' in script and 'return "download|||"' in script:
+            self.kinds.append('trigger')
             return self.trigger if isinstance(self.trigger, subprocess.CompletedProcess) \
                 else _done(self.trigger)
-        if 'play t' in script or 'stop' in script:
+        if 'player snapshot' in script:
+            self.kinds.append('snapshot')
+            s = {'state': 'stopped', 'mute': 'false', 'pid': '', 'pos': '0', 'airplay': ''}
+            s.update(self.snapshot)
+            return _done('|||'.join([s['state'], s['mute'], s['pid'], s['pos'], s['airplay']]))
+        if 'muted nudge' in script:
+            self.kinds.append('nudge')
+            if isinstance(self.nudge_out, BaseException):
+                raise self.nudge_out
+            self.fetched = self.nudge_out == 'ok|||'
+            return _done(self.nudge_out)
+        if 'restore player' in script:
+            self.kinds.append('restore')
             return _done('')
+        self.kinds.append('location')
+        if self.fetch_after_nudge and not self.fetched:
+            return _done(f'{self.cloud}|||')
         loc = self.locations.pop(0) if len(self.locations) > 1 else self.locations[0]
         return _done(f'{self.cloud}|||{loc}')
+
+    def script(self, kind):
+        return next(s for s, k in zip(self.scripts, self.kinds) if k == kind)
 
 
 class Clock:
@@ -104,7 +133,9 @@ class AmDownloadTests(unittest.TestCase):
         self.assertIn(f'{tb.AM_DOWNLOAD_TIMEOUT // 60} minutes', str(cm.exception))
         self.assertIn('matched', str(cm.exception))
         self.assertEqual(notes[0], '⬇️ Still downloading from Apple Music (30s)…')
-        self.assertEqual(len(notes), tb.AM_DOWNLOAD_TIMEOUT // tb.AM_PROGRESS_EVERY - 1)
+        self.assertEqual(notes[1], '🔇 Nudging Music to fetch it (muted)…')
+        self.assertTrue(all('Still downloading' in n for n in notes[2:]))
+        self.assertEqual(music.kinds.count('nudge'), 1, 'nudge exactly once')
 
     def test_music_not_answering_fails_fast(self):
         def hang(cmd, timeout):
@@ -114,12 +145,111 @@ class AmDownloadTests(unittest.TestCase):
                 tb.am_download('7')
         self.assertIn("didn't answer", str(cm.exception))
 
-    def test_download_error_falls_back_to_muted_play_and_restores_volume(self):
-        music = FakeMusic('error|||-1728 cannot download', ['', '/Music/Media/y.m4a'])
+    def test_download_error_nudges_immediately(self):
+        music = FakeMusic('error|||-1728 cannot download', ['/Music/Media/y.m4a'],
+                          fetch_after_nudge=True)
         with mock.patch.object(tb, '_run_bounded', music):
             self.assertEqual(tb.am_download('9'), '/Music/Media/y.m4a')
-        self.assertTrue(any('play t' in s for s in music.scripts))
-        self.assertIn('set sound volume to 100', music.scripts[-1], 'must unmute afterwards')
+        self.assertEqual(music.kinds[:4], ['trigger', 'snapshot', 'nudge', 'restore'])
+
+    def test_download_error_and_nudge_skipped_fails_with_reason(self):
+        music = FakeMusic('error|||-1728 x', [''], snapshot={'airplay': 'Living Room TV'})
+        with mock.patch.object(tb, '_run_bounded', music):
+            with self.assertRaises(tb.AMError) as cm:
+                tb.am_download('9')
+        self.assertIn('Living Room TV', str(cm.exception))
+        self.assertNotIn('nudge', music.kinds)
+
+
+class NudgeTests(unittest.TestCase):
+    """The muted-play nudge after AM_NUDGE_AFTER seconds with no file."""
+    setUp = AmDownloadTests.setUp
+    tearDown = AmDownloadTests.tearDown
+
+    def run_download(self, **kw):
+        notes = []
+        music = FakeMusic('download|||', ['/Music/Media/rocky.m4a'], fetch_after_nudge=True, **kw)
+        with mock.patch.object(tb, '_run_bounded', music):
+            try:
+                result = tb.am_download('15247', on_progress=notes.append)
+            except tb.AMError as e:
+                result = e
+        return music, notes, result
+
+    def test_nudges_after_60s_muted_and_file_lands(self):
+        music, notes, path = self.run_download()
+        self.assertEqual(path, '/Music/Media/rocky.m4a')
+        self.assertIn('🔇 Nudging Music to fetch it (muted)…', notes)
+        # nudge happens only after ~60s of polling, not before
+        polls_before = music.kinds.index('snapshot')
+        self.assertGreaterEqual(polls_before * tb.AM_POLL_INTERVAL, tb.AM_NUDGE_AFTER)
+        nudge = music.script('nudge')
+        self.assertLess(nudge.index('set mute to true'), nudge.index('play t'), 'muted before playing')
+        self.assertLess(nudge.index('current AirPlay devices'), nudge.index('play t'))
+        self.assertIn('stop', nudge)
+        self.assertEqual(music.kinds[music.kinds.index('nudge') + 1], 'restore')
+
+    def test_never_touches_sound_volume(self):
+        music, _, _ = self.run_download(snapshot={'state': 'paused', 'pid': 'ABCDEF0123456789'})
+        self.assertFalse(any('sound volume' in s for s in music.scripts))
+
+    def test_restores_paused_track_position_and_mute(self):
+        music, _, _ = self.run_download(snapshot={'state': 'paused', 'mute': 'false',
+                                                  'pid': 'ABCDEF0123456789', 'pos': '83.5'})
+        r = music.script('restore')
+        self.assertIn('whose persistent ID is "ABCDEF0123456789"', r)
+        self.assertIn('pause', r)
+        self.assertIn('set player position to 83.5', r)
+        self.assertTrue(r.rstrip().endswith('set mute to false\nend tell'), 'mute restored last')
+
+    def test_keeps_music_muted_if_it_was_muted(self):
+        music, _, _ = self.run_download(snapshot={'mute': 'true'})
+        self.assertIn('set mute to true', music.script('restore'))
+
+    def test_stopped_player_is_not_resumed(self):
+        music, _, _ = self.run_download(snapshot={'state': 'stopped', 'pid': 'ABCDEF01'})
+        self.assertNotIn('play pt', music.script('restore'))
+
+    def test_bad_persistent_id_is_not_put_in_a_script(self):
+        music, _, _ = self.run_download(snapshot={'state': 'paused', 'pid': 'x" & do shell script "y'})
+        self.assertNotIn('do shell script', music.script('restore'))
+
+    def test_skips_when_airplaying_to_tv(self):
+        music, notes, err = self.run_download(snapshot={'airplay': 'Living Room TV'})
+        self.assertIsInstance(err, tb.AMError)
+        self.assertNotIn('nudge', music.kinds)
+        self.assertNotIn('restore', music.kinds)
+        self.assertIn('Living Room TV', str(err))
+        self.assertTrue(any('didn\'t nudge' in n and 'Living Room TV' in n for n in notes))
+
+    def test_skips_when_music_is_playing(self):
+        music, _, err = self.run_download(snapshot={'state': 'playing'})
+        self.assertIsInstance(err, tb.AMError)
+        self.assertNotIn('nudge', music.kinds)
+        self.assertIn('already playing', str(err))
+
+    def test_airplay_switched_on_between_snapshot_and_play(self):
+        music, _, err = self.run_download(nudge_out='airplay|||Living Room TV')
+        self.assertIsInstance(err, tb.AMError)
+        self.assertIn('restore', music.kinds, 'restore still runs')
+        self.assertIn('Living Room TV', str(err))
+
+    def test_restore_runs_even_if_nudge_hangs(self):
+        music, _, err = self.run_download(nudge_out=subprocess.TimeoutExpired('osascript', 20))
+        self.assertIn('restore', music.kinds)
+        self.assertIsInstance(err, tb.AMError)   # never fetched → times out cleanly
+
+    def test_airplay_check_fails_closed(self):
+        for script in (tb._am_player_snapshot.__code__.co_consts, tb._am_nudge.__code__.co_consts):
+            src = ''.join(c for c in script if isinstance(c, str))
+            self.assertIn("couldn't check", src)
+
+    def test_nudges_only_once(self):
+        music = FakeMusic('download|||', [''])
+        with mock.patch.object(tb, '_run_bounded', music):
+            with self.assertRaises(tb.AMError):
+                tb.am_download('1')
+        self.assertEqual(music.kinds.count('nudge'), 1)
 
     def test_invalid_id(self):
         with self.assertRaises(tb.AMError):
@@ -129,9 +259,11 @@ class AmDownloadTests(unittest.TestCase):
     def test_generated_applescript_compiles(self):
         """Compile (not run) every script against Music's real dictionary.
         The old `startdownload t` fails here with -2741."""
-        music = FakeMusic('error|||x', ['', '/p.m4a'])
+        music = FakeMusic('download|||', ['/p.m4a'], fetch_after_nudge=True,
+                          snapshot={'state': 'paused', 'pid': 'ABCDEF01', 'pos': '12.5'})
         with mock.patch.object(tb, '_run_bounded', music):
             tb.am_download('1')
+        self.assertEqual({'trigger', 'location', 'snapshot', 'nudge', 'restore'}, set(music.kinds))
         with tempfile.TemporaryDirectory() as d:
             for i, script in enumerate(set(music.scripts)):
                 src, out = Path(d) / f'{i}.applescript', Path(d) / f'{i}.scpt'
