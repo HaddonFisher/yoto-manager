@@ -3130,7 +3130,8 @@ def _am_nudge(track_id) -> str:
         return 'Music couldn\'t be muted'
     if rc != 0 or status != 'ok':
         log_error(f'am_nudge [{track_id}]: rc={rc} out={out[:100]!r} err={err[:150]}')
-        return 'Music wouldn\'t play the track'
+        code = re.search(r'\((-?\d+)\)\s*$', err or '')
+        return 'failed: Music wouldn\'t play the track' + (f' (error {code.group(1)})' if code else '')
     return ''
 
 
@@ -3169,15 +3170,20 @@ def am_download(track_id: str, title: str = '', artist: str = '',
         return detail
 
     def nudge() -> str:
+        """'' if the nudge ran; otherwise a clause saying it was skipped
+        or tried-and-failed, e.g. "I didn't nudge it because …"."""
         if on_progress:
             on_progress('🔇 Nudging Music to fetch it (muted)…')
         try:
             reason = _am_nudge(track_id)
         except AMError as e:
             reason = str(e)
-        if reason:
-            log_activity(f'am_download [{track_id}]: nudge skipped — {reason}')
-        return reason
+        if not reason:
+            return ''
+        log_activity(f'am_download [{track_id}]: nudge did not run — {reason}')
+        if reason.startswith('failed: '):
+            return f'I tried a muted play to nudge it, but {reason[len("failed: "):]}'
+        return f'I didn\'t nudge it because {reason.rstrip(".")}'
 
     skipped = ''
     nudged = False
@@ -3185,8 +3191,8 @@ def am_download(track_id: str, title: str = '', artist: str = '',
         log_activity(f'am_download [{track_id}]: download command failed ({detail[:150]}) — nudging')
         skipped, nudged = nudge(), True
         if skipped:
-            raise AMError(f'Music couldn\'t download this track ({detail[:120]}), and I '
-                          f'didn\'t nudge it because {skipped[0].lower() + skipped[1:]}.')
+            raise AMError(f'Music couldn\'t download this track ({detail[:120]}), and '
+                          f'{skipped}.')
 
     start = last_note = time.monotonic()
     while True:
@@ -3196,14 +3202,14 @@ def am_download(track_id: str, title: str = '', artist: str = '',
             return path
         now = time.monotonic()
         if now - start >= AM_DOWNLOAD_TIMEOUT:
-            why = f' I didn\'t nudge it because {skipped[0].lower() + skipped[1:]}.' if skipped else ''
+            why = f' {skipped}.' if skipped else ''
             raise AMError(f'Apple Music didn\'t finish downloading within '
                           f'{AM_DOWNLOAD_TIMEOUT // 60} minutes (iCloud status: {cloud}).{why}')
         if not nudged and now - start >= AM_NUDGE_AFTER:
             skipped, nudged = nudge(), True
             last_note = time.monotonic()
             if skipped and on_progress:
-                on_progress(f'⬇️ Still waiting — didn\'t nudge: {skipped}.')
+                on_progress(f'⬇️ Still waiting — {skipped}.')
             continue
         if on_progress and now - last_note >= AM_PROGRESS_EVERY:
             last_note = now

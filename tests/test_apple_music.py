@@ -69,6 +69,8 @@ class FakeMusic:
             self.kinds.append('nudge')
             if isinstance(self.nudge_out, BaseException):
                 raise self.nudge_out
+            if isinstance(self.nudge_out, subprocess.CompletedProcess):
+                return self.nudge_out
             self.fetched = self.nudge_out == 'ok|||'
             return _done(self.nudge_out)
         if 'restore player' in script:
@@ -221,6 +223,7 @@ class NudgeTests(unittest.TestCase):
         self.assertNotIn('restore', music.kinds)
         self.assertIn('Living Room TV', str(err))
         self.assertTrue(any('didn\'t nudge' in n and 'Living Room TV' in n for n in notes))
+        self.assertIn("I didn't nudge it because Music is sending audio to Living Room TV", str(err))
 
     def test_skips_when_music_is_playing(self):
         music, _, err = self.run_download(snapshot={'state': 'playing'})
@@ -243,6 +246,15 @@ class NudgeTests(unittest.TestCase):
         for script in (tb._am_player_snapshot.__code__.co_consts, tb._am_nudge.__code__.co_consts):
             src = ''.join(c for c in script if isinstance(c, str))
             self.assertIn("couldn't check", src)
+
+    def test_failed_play_says_it_tried_with_error_code(self):
+        music, notes, err = self.run_download(nudge_out=_done(
+            '', '319:323: execution error: Music got an error: An error of type 9038 has occurred. (9038)', 1))
+        self.assertIsInstance(err, tb.AMError)
+        self.assertIn("I tried a muted play to nudge it, but Music wouldn't play the track (error 9038).",
+                      str(err))
+        self.assertNotIn("didn't nudge", str(err))
+        self.assertTrue(any(n.startswith('⬇️ Still waiting — I tried a muted play') for n in notes))
 
     def test_nudges_only_once(self):
         music = FakeMusic('download|||', [''])
