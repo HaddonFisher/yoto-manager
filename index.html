@@ -1560,8 +1560,12 @@ async function promptCreatePlaylist() {
   }
 }
 
-function logout() {
-  localStorage.setItem('yoto_signed_out', '1');  // don't auto-adopt Minilith's sign-in again here
+// manual=true is the Log out button: stop auto-adopting Minilith's sign-in in
+// this browser. An expired session (manual=false) must not set that flag, or
+// the next page load would skip the saved sign-in and ask for the Client ID.
+function logout(manual = true) {
+  if (manual) localStorage.setItem('yoto_signed_out', '1');
+  else localStorage.removeItem('yoto_signed_out');
   localStorage.removeItem('yoto_token');
   localStorage.removeItem('yoto_refresh_token');
   localStorage.removeItem('yoto_client_id');
@@ -1683,8 +1687,10 @@ async function api(path, method = 'GET', body = null) {
       opts.headers['Authorization'] = `Bearer ${state.token}`;
       res = await fetch(`${API_BASE}${path}`, opts);
     } else if (res.status === 401) {
-      // Only force-logout on a hard 401 with no refresh available
-      logout();
+      // Only force-logout on a hard 401 with no refresh available. Not a
+      // manual logout, so the next load still picks up Minilith's sign-in.
+      logout(false);
+      showSavedSignInOption();
       throw new Error('Session expired. Please log in again.');
     }
   }
